@@ -272,6 +272,15 @@ class Recompiler:
             body.append((a, w, s))
         if start == 0x02BBA1E8 and self.yww_jp_v32:
             private_gfac_header_frame(body, self)
+        if start == 0x02BEC76C and self.yww_jp_v32:
+            # StopDetection already cleared the worker's run flag. The caller
+            # polls OSIsThreadTerminated before reusing the detached thread.
+            # Bound the final polling delay to 2 ms, keeping the 64-bit tick
+            # calculation, sleep, and termination test intact.
+            for i, (addr, word, code) in enumerate(body):
+                if addr in (0x02BEC7AC, 0x02BEC7B8):
+                    assert word in (0x38000014, 0x1C8C0014)
+                    body[i] = (addr, word, translate(addr, (word & 0xffff0000) | 2, self))
         # restrict: guest memory never aliases the register file, so the compiler may keep
         # registers in host registers across guest loads/stores
         hooked = start in self.hooks

@@ -2304,11 +2304,16 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
     return skipped("no-attachments");
   uint32_t width = target->extent.width, height = target->extent.height;
   float sx = target->sx, sy = target->sy;
-  for (auto *&c : colors)
-    if (c && (c->extent.width != width || c->extent.height != height))
-      throw std::runtime_error("mismatched Vulkan attachments");
-  if (depth && (depth->extent.width < width || depth->extent.height < height))
-    depth = nullptr;
+  // Dynamic rendering permits different image sizes. Every active view must
+  // cover the render area; preserve the guest viewport and depth testing.
+  const auto intersect = [&](const Surface* attachment) {
+    if (attachment) {
+      width = std::min(width, attachment->extent.width);
+      height = std::min(height, attachment->extent.height);
+    }
+  };
+  for (const auto* color : colors) intersect(color);
+  intersect(depth);
   rprof::mark(rprof::kTargets);
   auto &p = pipeline(r, vs, ps, fs, topology, colors, depth);
   rprof::mark(rprof::kPipeline);

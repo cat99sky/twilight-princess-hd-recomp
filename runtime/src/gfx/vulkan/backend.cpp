@@ -1873,10 +1873,21 @@ static void init_device(std::vector<const char *> extensions,
   devices.resize(n);
   // First the GPUs with Vulkan 1.3 (in the driver's order), then those with VK_KHR_dynamic_rendering
   std::string unsuitable;  // the GPUs passed over, for the message when none is left
+#ifdef WWHD_GAME_CONTROL
+  const bool requireHardware = std::getenv("GAME_CONTROL_SOCKET") != nullptr;
+#endif
   for (DynamicRendering want : {DynamicRendering::Core, DynamicRendering::KHR}) {
     for (auto device : devices) {
       VkPhysicalDeviceProperties properties;
       vkGetPhysicalDeviceProperties(device, &properties);
+#ifdef WWHD_GAME_CONTROL
+      if (requireHardware && properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
+          properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+        if (want == DynamicRendering::Core)
+          unsuitable += std::string("\n") + properties.deviceName + ": game control requires a hardware GPU";
+        continue;
+      }
+#endif
       const DynamicRendering have = dynamic_rendering(device, properties, device_extensions(device));
       if (have != want) {
         if (want == DynamicRendering::KHR && have == DynamicRendering::None)

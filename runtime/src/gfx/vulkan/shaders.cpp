@@ -78,8 +78,15 @@ constexpr size_t maxCacheBytes = 128u * 1024u * 1024u;
 constexpr size_t maxSourceBytes = 4u * 1024u * 1024u;
 constexpr size_t maxSpirvWords = 1024u * 1024u;
 constexpr size_t maxCacheEntries = 65536;
-struct DiskShader { std::string source; std::vector<uint32_t> words; bool vertex; bool fromDisk = false; };
+struct DiskShader {
+    std::string source;
+    std::vector<uint32_t> words;
+    bool vertex;
+    bool fromDisk = false, used = false;
+    size_t record_bytes() const { return 20 + source.size() + words.size() * 4; }
+};
 std::unordered_map<uint64_t, DiskShader> diskShaders;
+std::vector<uint64_t> evictionCandidates;
 std::string diskPath;
 bool diskInitialized = false, diskDirty = false;
 uint64_t diskChangedFrame = 0, diskAttemptFrame = 0, diskRevision = 0;
@@ -163,8 +170,13 @@ void initialize_disk_cache() {
         if(!file) return;
         bool read=fread(bytes.data(),1,bytes.size(),file)==bytes.size() && fgetc(file)==EOF && !ferror(file);
         fclose(file);
-        if(read && decode_disk_cache(bytes,diskShaders)) { ++stats.diskLoads; diskBytes=bytes.size(); }
-    } catch(...) { diskShaders.clear(); }
+        if(read && decode_disk_cache(bytes,diskShaders)) {
+            evictionCandidates.reserve(diskShaders.size());
+            for(const auto& entry : diskShaders) evictionCandidates.push_back(entry.first);
+            ++stats.diskLoads;
+            diskBytes=bytes.size();
+        }
+    } catch(...) { diskShaders.clear(); evictionCandidates.clear(); }
     stats.diskLoadNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now()-start).count();
 }
@@ -810,6 +822,7 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
         cache_fingerprint() ^ (vertex ? 0x9E3779B97F4A7C15ull : 0xD1B54A32D192ED03ull);
     auto cached=diskShaders.find(spirvKey);
     if(cached!=diskShaders.end() && cached->second.vertex==vertex && cached->second.source==shader->glsl) {
+        cached->second.used=true;
         shader->spirv=cached->second.words;
         if(cached->second.fromDisk) ++stats.diskHits;
         else ++stats.spirvReuseHits;
@@ -820,12 +833,25 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
         stats.spirvCompileNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now()-compileStart).count();
         if(shader->glsl.size()<=maxSourceBytes &&
-           cache_spirv_valid(shader->spirv) && diskShaders.size()<maxCacheEntries) {
-            size_t oldBytes=cached==diskShaders.end() ? 0 :
-                20+cached->second.source.size()+cached->second.words.size()*4;
+           cache_spirv_valid(shader->spirv)) {
+            size_t oldBytes=cached==diskShaders.end() ? 0 : cached->second.record_bytes();
             size_t newBytes=20+shader->glsl.size()+shader->spirv.size()*4;
-            if(newBytes<=maxCacheBytes-(diskBytes-oldBytes)) {
-                diskShaders.insert_or_assign(spirvKey,DiskShader{shader->glsl,shader->spirv,vertex,false});
+            auto fits = [&] {
+                return newBytes<=maxCacheBytes-(diskBytes-oldBytes) &&
+                       (oldBytes || diskShaders.size()<maxCacheEntries);
+            };
+            // A full cache otherwise recompiles every new shader on every launch.
+            // Prefer entries this run actually uses. Examine each old key at most once.
+            while(!fits() && !evictionCandidates.empty()) {
+                auto key=evictionCandidates.back();
+                evictionCandidates.pop_back();
+                auto victim=diskShaders.find(key);
+                if(key==spirvKey || victim==diskShaders.end() || victim->second.used) continue;
+                diskBytes-=victim->second.record_bytes();
+                diskShaders.erase(victim);
+            }
+            if(fits()) {
+                diskShaders.insert_or_assign(spirvKey,DiskShader{shader->glsl,shader->spirv,vertex,false,true});
                 diskBytes=diskBytes-oldBytes+newBytes;
                 ++diskRevision;
                 diskDirty=!diskPath.empty();
@@ -883,7 +909,7 @@ DiskSaveResult write_shader_snapshot(DiskSnapshot snapshot,std::string path,uint
         std::vector<uint8_t> payload;
         size_t expected=0;
         for(const auto& [key,entry]:snapshot) {
-            size_t bytes=20+entry.source.size()+entry.words.size()*4;
+            size_t bytes=entry.record_bytes();
             if(bytes>maxCacheBytes-40-expected) return finish();
             expected+=bytes;
         }

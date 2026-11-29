@@ -6,6 +6,8 @@
 #include "runtime.h"
 
 #include <atomic>
+#include <cstdlib>
+#include <cstring>
 
 using namespace Latte;
 
@@ -170,7 +172,18 @@ HLE(gx2, GX2SetPolygonOffset) {
 }
 // Cemu's renderers act only on special states 0 (fast clear), 5 and 8; TP HD sets 2, which needs nothing
 HLE(gx2, GX2SetSpecialState) {
-    if (arg(c, 0) != 2) LOG("[gx2] GX2SetSpecialState(%u, %u) ignored (lr=%08X)", arg(c, 0), arg(c, 1), c->lr);
+    const uint32 state = arg(c, 0);
+    if (state == 2) return;
+    static const bool trace = [] {
+        const char* value = std::getenv("WWHD_TRACE_SPECIAL_STATE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    // Keep one diagnostic per ignored state. Reserve the last bit for unknown IDs.
+    static std::atomic<uint32> seen{0};
+    const uint32 bit = 1u << (state < 31 ? state : 31);
+    if (!trace && ((seen.load(std::memory_order_relaxed) & bit) ||
+                   (seen.fetch_or(bit, std::memory_order_relaxed) & bit))) return;
+    LOG("[gx2] GX2SetSpecialState(%u, %u) ignored (lr=%08X)", state, arg(c, 1), c->lr);
 }
 
 HLE(gx2, GX2SetRasterizerClipControl) {

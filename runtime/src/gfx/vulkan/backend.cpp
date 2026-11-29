@@ -5,6 +5,7 @@
 #define VK_USE_PLATFORM_METAL_EXT  // VK_EXT_metal_surface: AppKit views' CAMetalLayers
 #endif
 #include "backend.h"
+#include "../../game_control.h"
 #include "buffer_cache.h"
 #include "render_prof.h"
 #include "report_header.h"
@@ -1336,6 +1337,21 @@ static void request_present_dump(const std::string& path) { gfx::request_present
 static std::atomic<bool> captureRequested{false};
 void request_capture() { captureRequested = true; }
 static void frame_dumps(uint64_t frame) {
+#ifdef WWHD_GAME_CONTROL
+  if (const uint64_t ticket = game_control_capture_request(frame)) {
+    if (R.tv.scan && R.tv.scan->image) {
+      try {
+        const auto pixels = read_surface_rgba(*R.tv.scan, R.tv.srgb.load());
+        game_control_capture(ticket, frame, pixels.data(), pixels.size(),
+                             R.tv.scan->extent.width, R.tv.scan->extent.height);
+      } catch (const std::exception&) {
+        game_control_capture(ticket, frame, nullptr, 0, 0, 0);
+      }
+    } else {
+      game_control_capture(ticket, frame, nullptr, 0, 0, 0);
+    }
+  }
+#endif
   if (requested_dump_frame(frame)) {
     dump_scan(R.tv, "frame_" + std::to_string(frame) + ".png");
     dump_scan(R.drc, "frame_" + std::to_string(frame) + "_drc.png");

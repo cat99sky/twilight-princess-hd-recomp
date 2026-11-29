@@ -33,10 +33,14 @@ static bool env_is(const char *key, const char *expected) {
 static thread_local uint32_t physics_handle, motion_controller;
 extern "C" void __real_f_02312E74(Cpu *);
 
-extern "C" double yww_bench_step(unsigned controller) {
+static bool candidate_enabled() {
     static const bool active = env_is("YWW_HALF_MOVE", "1") && env_is("WWHD_INTERP", "1") &&
                                env_is("WWHD_INTERP_FPS", "120");
-    return active && controller && controller == motion_controller ? 0.5 : 1.0;
+    return active;
+}
+
+extern "C" double yww_bench_step(unsigned controller) {
+    return candidate_enabled() && controller && controller == motion_controller ? 0.5 : 1.0;
 }
 
 // PlCollision prepares distinct Y and X requests on the guest stack. Scale each
@@ -44,7 +48,9 @@ extern "C" double yww_bench_step(unsigned controller) {
 extern "C" void __wrap_f_02312E74(Cpu *c) {
     const bool owner = physics_handle && c->r[29] == physics_handle;
     const bool request = c->lr == 0x028FFE78 || c->lr == 0x028FFE98;
-    if (!owner || !request || yww_bench_step(motion_controller) == 1.0) {
+    static const bool trace_enemy_step = env_is("YWW_ENEMY_STEP", "1");
+    const bool enemy_request = trace_enemy_step && (c->lr == 0x0249681C || c->lr == 0x0249683C);
+    if (!candidate_enabled() || (!(owner && motion_controller && request) && !enemy_request)) {
         __real_f_02312E74(c);
         return;
     }

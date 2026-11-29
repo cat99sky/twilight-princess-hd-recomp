@@ -40,3 +40,13 @@ The first player and draw-root callbacks and GX2 swaps independently measured 11
 In the combined run, all three counters measured 117.68/s over the common five-second interval. The guest swap intervals had P95 of 8.4 ms, P99 of 12.7 ms and a maximum of 43.9 ms. At about 1502 ms, before the scheduled A press, the original run was grounded at (51.2383, 63.0250) and the candidate was airborne at (50.1241, 63.7849). The intervals and the position difference make the remaining timing error observable. Benchmark swap intervals are logged to 0.1 ms; counts of swaps exceeding 20 ms use the same interval as the update-rate calculation.
 
 This comparison covers the start of 1-1, including the first encounter. Whole-course event timing, cold save readback after a clear, audio synchronization, and actual visible presentations at 4K remain unverified.
+
+## Adjacent guest frames
+
+A separate candidate replay captured the 3840×2160 TV images at GX2 swaps 6320–6323. Each player callback advanced X by about 0.08333 units, and each adjacent pair had different pixels within the central 1920×1080 region. The [per-frame table](substep-frames.csv) includes SHA-256 of that region in packed RGB24. FFmpeg used `crop=1920:1080:960:540,format=rgb24` and the `framehash` muxer. PNG readback took about 0.42 seconds per capture, so frame pacing comes exclusively from the separate timing runs.
+
+## First moving enemy
+
+In separate runs the JP v32 virtual table identified the first enemy as `Enemy100Object`. The existing runtime trace `WWHD_WATCH=0243babc WWHD_WATCH_EXPR=3+a0 WWHD_WATCH_LIMIT=8000` recorded its X position at callback entry. Group records by guest object and match the preceding swap marker to the player trace. The first instance was `2A59B930` in these runs. From approximately 1000 to 1350 ms, it moved left by 0.42001 units in the original run and 0.84002 in the player-only candidate. The starting positions already differed when the timed pad trace began.
+
+An optional third run adds `YWW_ENEMY_STEP=1` to the 120 Hz candidate and scales the two movement requests prepared by the shared enemy collision routine at `02496818` and `02496838`. In the same interval this enemy remained at X 53.44018. The player's first airborne sample before the A press occurred at 1551.98 ms (original), 1451.90 ms (player-only) and 1643.76 ms (with enemy scaling). This trial moves the first encounter to the other side of the reference time. Reproducing the enemy's movement and idle state transitions from spawn is still necessary. The separate switch allows repeating this negative result without enabling it in the player benchmark.

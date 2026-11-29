@@ -1589,8 +1589,9 @@ void _emitALUOP2InstructionCode(LatteDecompilerShaderContext* shaderContext, Lat
 		}
 		else if( cfInstruction->type == GPU7_CF_INST_ALU_BREAK )
 		{
-			src->add("if (predResult) break;" _CRLF);
-			src->addFmt("{} = false;" _CRLF, _getActiveMaskCVarName(shaderContext, cfInstruction->activeStackDepth + 1));
+			// ALU_BREAK exits lanes whose predicate fails. Passing lanes
+			// retain their execution mask for the rest of the loop body.
+			src->add("if (!predResult) break;" _CRLF);
 		}
 		else
 			cemu_assert_debug(false);

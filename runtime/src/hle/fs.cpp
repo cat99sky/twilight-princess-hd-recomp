@@ -205,10 +205,13 @@ int32_t open_file(Cpu* c, const char* api, const std::string& gpath, const std::
     return status;
 }
 
-FILE* file(uint32_t h) {
-    std::lock_guard<std::mutex> lk(g_fs_mutex);
+FILE* file_locked(uint32_t h) {
     auto it = g_files.find(h);
     return it == g_files.end() ? nullptr : it->second.f;
+}
+FILE* file(uint32_t h) {
+    std::lock_guard<std::mutex> lk(g_fs_mutex);
+    return file_locked(h);
 }
 
 int32_t stat_path(const std::string& gpath, uint32_t out) {
@@ -281,11 +284,13 @@ HLE(coreinit, FSOpenFile) {
 
 // -> elements read; pos >= 0 reads from there (FSReadFileWithPos)
 static int32_t read_file(uint32_t dst, uint32_t size, uint32_t count, uint32_t handle, int64_t pos = -1) {
-    FILE* f = file(handle);
-    if (!f || size == 0) return 0;
+    if (size == 0 || count == 0) return 0;
     size_t n;
     {
         BlockingScope b;  // the calling thread waits for the disc; others on its core run
+        std::lock_guard<std::mutex> lk(g_fs_mutex);
+        FILE* f = file_locked(handle);
+        if (!f) return 0;
         if (pos >= 0 && host::file_seek(f, pos, SEEK_SET) != 0) return FS_ACCESS_ERROR;
         // the kernel writes guest memory here: write-protected texture pages would fail the read
         // (EFAULT) instead of faulting into the write tracker (write_watch.h)
@@ -370,21 +375,34 @@ HLE(coreinit, FSChangeDirAsync) {
 }
 HLE(coreinit, FSGetErrorCodeForViewer) { ret(c, 0); }
 
-HLE(coreinit, FSWriteFile) {
+static int32_t write_request(Cpu* c, bool positioned) {
     uint32_t src = arg(c, 2), size = arg(c, 3), count = arg(c, 4);
-    FILE* f = file(arg(c, 5));
-    if (!f || size == 0) { ret(c, 0); return; }
-    size_t n;
-    {
-        BlockingScope b;
-        n = fwrite(mem::ptr(src), 1, (size_t)size * count, f);
-        fflush(f);
-    }
-    ret(c, (uint32_t)(n / size));
+    if (!size || !count) return 0;
+    if (!src || uint64_t(size) * count > (1ull << 32) - src) return FS_ACCESS_ERROR;
+    BlockingScope b;
+    std::lock_guard<std::mutex> lk(g_fs_mutex);
+    FILE* f = file_locked(arg(c, positioned ? 6 : 5));
+    if (!f) return FS_ACCESS_ERROR;
+    if (positioned && host::file_seek(f, arg(c, 5), SEEK_SET) != 0) return FS_ACCESS_ERROR;
+    const size_t written = fwrite(mem::ptr(src), size, count, f);
+    if (fflush(f) != 0 || (written == 0 && ferror(f))) return FS_ACCESS_ERROR;
+    return static_cast<int32_t>(written);
+}
+
+HLE(coreinit, FSWriteFile) { ret(c, write_request(c, false)); }
+HLE(coreinit, FSWriteFileWithPos) { ret(c, write_request(c, true)); }
+HLE(coreinit, FSWriteFileAsync) {
+    const int32_t result = write_request(c, false);
+    async_done(c, arg(c, 0), arg(c, 1), result, ld32(c->r[1] + 0x8));
+}
+HLE(coreinit, FSWriteFileWithPosAsync) {
+    const int32_t result = write_request(c, true);
+    async_done(c, arg(c, 0), arg(c, 1), result, ld32(c->r[1] + 0xC));
 }
 
 HLE(coreinit, FSSetPosFile) {
-    FILE* f = file(arg(c, 2));
+    std::lock_guard<std::mutex> lk(g_fs_mutex);
+    FILE* f = file_locked(arg(c, 2));
     ret(c, f && host::file_seek(f,arg(c,3),SEEK_SET) == 0 ? FS_OK : FS_ACCESS_ERROR);
 }
 

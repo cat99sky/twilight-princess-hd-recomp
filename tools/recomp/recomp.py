@@ -14,6 +14,7 @@ Output:
 import argparse
 import bisect
 import collections
+import hashlib
 import json
 import os
 import re
@@ -44,9 +45,43 @@ DATA_IMPORT_BASE = 0xC1000000
 DATA_IMPORT_STRIDE = 0x1000
 
 
+def is_yww_jp_v32(program, path):
+    entry = 0x02BBA1E8
+    if not program.in_text(entry) or program.word(entry) != 0x7C0802A6:
+        return False
+    with open(path, "rb") as source:
+        return hashlib.sha256(source.read()).hexdigest() == (
+            "b403574f845cb3375444dbd10a3d6c16bf2e916a36079ef803cfe981caaf0005"
+        )
+
+
+def private_gfac_header_frame(body, ctx):
+    # YWW's archive workers read and then parse a shared 64-byte GFAC header.
+    # A second worker can overwrite the first header while its FS call yields.
+    # Extend the reader's guest frame, preserving its backchain and the
+    # caller's LR slot. After the GPR spill area there is room for an aligned
+    # 64-byte read entirely within the frame, including worst-case alignment.
+    frame_words = {
+        0x02BBA1EC: 0x9421FF40,  # stwu r1,-192(r1)
+        0x02BBA204: 0x900100C4,  # stw r0,196(r1)
+        0x02BBA280: 0x800100C4,  # lwz r0,196(r1)
+        0x02BBA290: 0x382100C0,  # addi r1,r1,192
+    }
+    for index, (addr, original, code) in enumerate(body):
+        if addr in frame_words:
+            code = translate(addr, frame_words[addr], ctx)
+        elif addr == 0x02BBA218:
+            # r5 is the actual title-configured alignment. Keep its original
+            # fallback when the scratch allocation or configuration differs.
+            code += (" if (c->r[31] && c->r[5] == 64u)"
+                     " c->r[31] = (c->r[1] + 95u) & ~63u;")
+        body[index] = (addr, original, code)
+
+
 class Recompiler:
     def __init__(self, path, trace_returns=(), trace_return_string=None):
         self.p = Program(path)
+        self.yww_jp_v32 = is_yww_jp_v32(self.p, path)
         self.p.discover()
         self.entries = set(self.p.entries)
         self.imports = {}  # slot address -> (lib, name, kind)
@@ -235,6 +270,8 @@ class Recompiler:
                 self.unhandled[str(e)] += 1
                 s = "ppc_unimplemented(c, 0x%08Xu, 0x%08Xu);" % (a, w)
             body.append((a, w, s))
+        if start == 0x02BBA1E8 and self.yww_jp_v32:
+            private_gfac_header_frame(body, self)
         # restrict: guest memory never aliases the register file, so the compiler may keep
         # registers in host registers across guest loads/stores
         hooked = start in self.hooks

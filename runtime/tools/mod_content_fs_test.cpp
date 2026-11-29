@@ -28,7 +28,18 @@ namespace threads {void block_begin(){}void block_end(){}}
 namespace wwatch {void host_write_begin(uint32_t,uint32_t){}void host_write_end(uint32_t,uint32_t){}}
 uint32_t guest_call(Cpu*,uint32_t,std::initializer_list<uint32_t>){return 0;}bool os_send_message(uint32_t,const std::array<uint32_t,4>&,uint32_t){return true;}
 void fs_ss_save(ss::Writer&);void fs_ss_load(ss::Reader&);
-int32_t call(const char* name,std::initializer_list<uint32_t> args){Cpu c{};size_t i=3;for(auto a:args)c.r[i++]=a;functions().at(name)(&c);return int32_t(c.r[3]);}
+int32_t call(const char* name,std::initializer_list<uint32_t> args){
+ Cpu c{};
+ c.r[1]=base+0xE000;
+ size_t i=0;
+ for(auto a:args){
+  if(i<8)c.r[3+i]=a;
+  else st32(c.r[1]+8+4*(i-8),a);
+  ++i;
+ }
+ functions().at(name)(&c);
+ return int32_t(c.r[3]);
+}
 uint32_t open(const std::string& path,const std::string& mode="rb"){
  mem::write_cstr(base,path,1024);mem::write_cstr(base+1024,mode,32);
  assert(call("coreinit:FSOpenFile",{0,0,base,base+1024,base+1100,0})==0);return ld32(base+1100);
@@ -66,6 +77,22 @@ int main(int argc,char** argv){
  // Update/write opens bypass replacement files, including savestate reopens.
  h=open("/vol/content/res/Object/model.arc","r+b");assert(read(h,3)=="ori");ss::Writer update;fs_ss_save(update);ss::Reader resume(update.b.data(),update.b.size());fs_ss_load(resume);assert(read(h,64)=="ginal");close(h);
  h=open("/vol/save/user/model.arc","wb");memcpy(mem::ptr(base+8192),"safe",4);assert(call("coreinit:FSWriteFile",{0,0,base+8192,1,4,h,0})==4);close(h);assert(text(root/"save"/"user"/"model.arc")=="safe");
+ // A positioned write returns whole elements and leaves the cursor after its data.
+ h=open("/vol/save/user/model.arc","r+b");
+ memcpy(mem::ptr(base+8192),"XY",2);
+ assert(call("coreinit:FSWriteFileWithPos",{0,0,base+8192,2,1,1,h,0})==1);
+ assert(call("coreinit:FSWriteFile",{0,0,base+8192,1,1,h,0})==1);
+ close(h);
+ h=open("/vol/save/user/model.arc");
+ assert(read(h,64)=="sXYX");
+ close(h);
+ h=open("/vol/save/user/model.arc","r+b");
+ constexpr uint32_t block=base+0xA000, params=base+0xC000;
+ assert(call("coreinit:FSWriteFileWithPosAsync",{0,block,base+8192,2,1,0,h,0,0,params})==0);
+ assert(ld32(block+0xA40+0x24)==1);
+ close(h);
+ assert(call("coreinit:FSWriteFileWithPos",{0,0,base+8192,2,1,0,h,0})<0);
+ assert(text(root/"save"/"user"/"model.arc")=="XYYX");
  // Directory enumeration retains original names but must describe replacement sizes.
  mem::write_cstr(base,"/vol/content/res/Object",1024);assert(call("coreinit:FSOpenDir",{0,0,base,base+1100,0})==0);auto dir=ld32(base+1100);bool found=false;
  while(call("coreinit:FSReadDir",{0,0,dir,base+2048,0})==0){if(mem::read_cstr(base+2048+0x64)=="model.arc"){found=true;assert(ld32(base+2048+0x10)==strlen(expected));}}

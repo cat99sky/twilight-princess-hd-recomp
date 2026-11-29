@@ -245,7 +245,9 @@ static void default_vulkan_cpu_paths() {
     }
 }
 
+#include "game_control.h"
 int main(int argc, char** argv) {
+    if (!game_control_start()) return 1;
     apply_portable_mode();
     default_vulkan_cpu_paths();
 #ifdef _WIN32

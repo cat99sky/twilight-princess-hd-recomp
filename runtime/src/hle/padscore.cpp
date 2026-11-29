@@ -4,6 +4,7 @@
 #include "../crashrec.h"
 #include "../runtime.h"
 #include "../input.h"
+#include "../game_control.h"
 #include "../motion/motion.h"
 #include "../rumble.h"
 
@@ -79,6 +80,7 @@ HLE(padscore, KPADReadEx) {
     }
     static uint32_t last = 0;
     input::PadState p = crashrec::read(1);  // crash recovery records/replays it
+    merge_game_control(p);
     motion::right_stick(p.rx, p.ry);  // the Pro Controller's stick decides gyro use too (motion.h)
     uint32_t hold = pro_buttons(p.buttons);
     memset(mem::ptr(st), 0, 0xF0);

@@ -1,6 +1,7 @@
 // Libraries the game uses for system integration and online features.
 // Online services (Miiverse, SpotPass, accounts) report "unavailable".
 #include "../crashrec.h"
+#include "../game_control.h"
 #include <mutex>
 #include <chrono>
 #include <thread>
@@ -339,6 +340,7 @@ HLE(vpad, VPADRead) {
         p.buttons = 0;
         p.lx = p.ly = p.rx = p.ry = 0;
     } else if (!repeat) {
+        merge_game_control(p);
         motion::right_stick(p.rx, p.ry);  // for the gyro log
     }
     uint32_t hold = p.buttons;

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <cstring>
 
 extern "C" void __real_ppc_dispatch(Cpu *);
 extern uint64_t exchange_number() asm("_ZN6interp11logic_stepsEv");
@@ -22,6 +23,40 @@ extern uint32_t g_watch_store_lo, g_watch_store_hi;
 
 static std::atomic<uint64_t> origin{0}, draws{0}, draw_roots{0}, swaps{0};
 static thread_local uint32_t player, frame;
+
+static bool env_is(const char *key, const char *expected) {
+    const char *value = std::getenv(key);
+    return value && std::strcmp(value, expected) == 0;
+}
+
+#ifdef YWW_BENCH_HALF_STEP
+static thread_local uint32_t physics_handle, motion_controller;
+extern "C" void __real_f_02312E74(Cpu *);
+
+extern "C" double yww_bench_step(unsigned controller) {
+    static const bool active = env_is("YWW_HALF_MOVE", "1") && env_is("WWHD_INTERP", "1") &&
+                               env_is("WWHD_INTERP_FPS", "120");
+    return active && controller && controller == motion_controller ? 0.5 : 1.0;
+}
+
+// PlCollision prepares distinct Y and X requests on the guest stack. Scale each
+// copied request before the game queries the terrain and resolves contacts.
+extern "C" void __wrap_f_02312E74(Cpu *c) {
+    const bool owner = physics_handle && c->r[29] == physics_handle;
+    const bool request = c->lr == 0x028FFE78 || c->lr == 0x028FFE98;
+    if (!owner || !request || yww_bench_step(motion_controller) == 1.0) {
+        __real_f_02312E74(c);
+        return;
+    }
+    const uint32_t base = c->r[3];
+    const uint32_t index = ld32(base + 0x1a54);
+    if (index >= 5) std::abort();
+    __real_f_02312E74(c);
+    const uint32_t xy = base + index * 0x544 + 0x53c;
+    stf32(xy, ldf32(xy) * 0.5);
+    stf32(xy + 4, ldf32(xy + 4) * 0.5);
+}
+#endif
 
 static uint64_t monotonic_ns() {
     timespec t{};
@@ -55,9 +90,11 @@ input::PadState timed_pad_read(int channel) {
     uint64_t start = origin.load();
     if (!start && origin.compare_exchange_strong(start, now)) start = now;
     const double ms = now >= start ? (now - start) / 1e6 : 0.0;
-    pad.lx = ms >= 100 && ms < 5300 ? 1.0f : 0.0f;
+    static const bool standing_jump = env_is("YWW_STANDING_JUMP", "1");
+    pad.lx = !standing_jump && ms >= 100 && ms < 5300 ? 1.0f : 0.0f;
     pad.ly = 0;
-    pad.buttons = ms >= 2750 && ms < 3470 ? input::kA : 0;
+    const double press = standing_jump ? 300 : 2750;
+    pad.buttons = ms >= press && ms < press + 720 ? input::kA : 0;
     static thread_local int previous = -1;
     const int mask = (pad.lx > 0) + 2 * (pad.buttons != 0);
     if (mask != previous) {
@@ -87,12 +124,17 @@ extern "C" void __wrap_ppc_dispatch(Cpu *c) {
         __real_ppc_dispatch(c);
         return;
     }
+    const uint32_t object = c->r[3];
+#ifdef YWW_BENCH_HALF_STEP
+    physics_handle = ld32(object + 0x59c);
+    const auto controller_part = ld32(object + 0x4fc);
+    motion_controller = controller_part ? ld32(controller_part + 0x28) : 0;
+#endif
     const double ms = (monotonic_ns() - start) / 1e6;
     if (ms > 5600) {
         __real_ppc_dispatch(c);
         return;
     }
-    const uint32_t object = c->r[3];
     if (object < g_watch_store_lo || object > g_watch_store_hi - 0x525) {
         fprintf(stderr, "[contact] player %08x is outside the monitored heap range\n", object);
         std::abort();

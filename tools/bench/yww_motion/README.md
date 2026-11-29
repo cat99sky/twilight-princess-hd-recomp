@@ -2,6 +2,8 @@
 
 The [wall-clock follow-up](wall-clock.md) records the position writers, grounded-state transition and independent draw counts under the same timed controls at two clock rates.
 
+The [native substep experiment](substep.md) tests changes to running and jumping against that baseline in a separate diagnostic build.
+
 This developer-only capture measures the Japanese v32 player's callback independently of the GX2 exchange counter on x86-64 Linux. The guest PC is `028F5C9C`. The task dispatcher calls it at `02BD7C84` with the player object in r3. The corresponding method pointer at `1020E120` belongs to the `Player00` virtual table. The callback copies three words from object offsets `A0/A4/A8` to `5B0/5B4/5B8` on entry.
 
 Use a separate build of the runtime for RPX SHA-256 `b403574f845cb3375444dbd10a3d6c16bf2e916a36079ef803cfe981caaf0005`. In a diagnostic checkout, add these two lines after CMake defines the `wwhd` executable and build it using the normal Yoshi settings:

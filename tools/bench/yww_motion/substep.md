@@ -1,0 +1,42 @@
+# JP v32 native motion substep experiment
+
+This diagnostic build advances the first player's movement on each real game update in World 1-1 on the RX 7900 XT. The integration interval is half of an original gameplay tick. It acts on a player's acceleration, velocity and requested displacement before terrain contact resolution. The runnable Steam library build uses its original timing.
+
+## Reproduce
+
+1. Follow the [wall-clock baseline](wall-clock.md) using a fresh copy of the generated C directory and the same JP v32 RPX (`b403574f845cb3375444dbd10a3d6c16bf2e916a36079ef803cfe981caaf0005`). Set CMake's `GEN_DIR` to the copy. Locate the generated unit containing both `f_02886130` and `f_028866EC`; with the tested recompiler settings it is `code_074.c`.
+2. Compile the Rust transformer, write its output to a separate file, and replace that unit in the diagnostic copy after the transformer exits successfully. It checks the instruction addresses, PowerPC opcodes and translated operands, and rejects a second application.
+3. Use the CMake linker wrappers from the wall-clock baseline. Add `target_compile_definitions(wwhd PRIVATE YWW_BENCH_HALF_STEP)` and `target_link_options(wwhd PRIVATE "LINKER:--wrap=f_02312E74")`. Rebuild the generated game code and `wwhd`.
+4. Use the same isolated save, process-local pad controls, shader cache, and 3840×2160 Vulkan configuration. Set `WWHD_INTERP=1 WWHD_INTERP_FPS=120 YWW_HALF_MOVE=1` for the candidate. Yoshi's profiler must report zero hold passes. For the normal-speed control set `WWHD_INTERP=0`. This benchmark first resolves the player and its controller at the wall-clock handoff.
+5. For an isolated standing jump, add `YWW_STANDING_JUMP=1` to both runs. The pad stays neutral horizontally. The probe requests A from 300 to 1020 milliseconds and logs the edges as the guest reads them. Compare the actual press and release times alongside the grounded transitions.
+
+```sh
+rustc --edition=2021 -O tools/bench/yww_motion/run_substep.rs -o /tmp/yww-substep
+/tmp/yww-substep < "$GEN_DIR/code_074.c" > "$GEN_DIR/code_074.substep" &&
+    mv "$GEN_DIR/code_074.substep" "$GEN_DIR/code_074.c"
+rustc --edition=2021 -O tools/bench/yww_motion/wall_clock_report.rs -o /tmp/yww-wall-report
+/tmp/yww-wall-report < game.log
+```
+
+## What changes in the simulation
+
+The player's `PlCollision` method at `028FFDE0` splits the requested velocity into X and Y movement. The calls to `02312E74` returning to `028FFE78` and `028FFE98` copy each request into a stack-local collision work list. Each copied vector is scaled before the game queries its terrain and selects a response. The resolved coordinates and penetration corrections stay in world units.
+
+The run controller at `02886130` advances or decays an acceleration ramp before adding acceleration to horizontal velocity. The transformation scales both updates by the step duration and retains the game's limits and initial run impulse. The air controller at `028866EC` uses the magnitudes at offsets `660` and `664` to apply acceleration to velocity, and updates the magnitudes for the next step. The experimental build also scales these increments. The player handle and controller come from the current player callback; the step conversion applies only to that controller. Timers, other actors, flutter and display presentation require separate evidence.
+
+## SteamOS results
+
+The [measurements](substep-results.csv) include a 60 Hz reference, a clock-only 120 Hz comparison, a displacement-only build, and the candidate. The ramp-only build also corrects horizontal acceleration. The final build adds the air controller changes. All captures used real Vulkan draws in a hidden 3840×2160 window, with process-local input, no host input and zero recorded hold passes.
+
+| Measurement | Original | Clock only | Half displacement | Final candidate |
+| --- | ---: | ---: | ---: | ---: |
+| Rightward travel at wall-clock 500 ms, starting at rest | 2.73822 | 6.73825 | 3.36907 | 2.69086 |
+| Travel between 500 and 1000 ms | 5.00004 | 4.40008 | 4.99992 | 4.99992 |
+| Standing-jump height | 4.60142 | — | 2.55471 | 4.55014 |
+| Standing-jump airborne time (ms) | 1017.69 | — | 917.59 | 1034.41 |
+
+The first player and draw-root callbacks and GX2 swaps independently measured 119.88/s for the candidate standing jump. The A press was sampled at 300.29 ms for both the original and the candidate; release was sampled at 1034.36 and 1028.04 ms, respectively. Both runs reached peak height at approximately 668 ms. The candidate's first airborne sample came 8.29 ms earlier and its first grounded sample came 8.42 ms later. A separate control with the final binary, normal clock and the feature off measured 4.60142 units and 1017.65 ms.
+
+In the combined run, all three counters measured 117.68/s over the common five-second interval. The guest swap intervals had P95 of 8.4 ms, P99 of 12.7 ms and a maximum of 43.9 ms. At about 1502 ms, before the scheduled A press, the original run was grounded at (51.2383, 63.0250) and the candidate was airborne at (50.1241, 63.7849). The intervals and the position difference make the remaining timing error observable. Benchmark swap intervals are logged to 0.1 ms; counts of swaps exceeding 20 ms use the same interval as the update-rate calculation.
+
+This comparison covers the start of 1-1, including the first encounter. Whole-course event timing, cold save readback after a clear, audio synchronization, and actual visible presentations at 4K remain unverified.

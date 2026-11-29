@@ -88,6 +88,7 @@ int main(int argc,char** argv){
  close(h);
  h=open("/vol/save/user/model.arc","r+b");
  constexpr uint32_t block=base+0xA000, params=base+0xC000;
+ memcpy(mem::ptr(base+8192),"XY",2);
  assert(call("coreinit:FSWriteFileWithPosAsync",{0,block,base+8192,2,1,0,h,0,0,params})==0);
  assert(ld32(block+0xA40+0x24)==1);
  close(h);

@@ -57,7 +57,7 @@ An optional third run adds `YWW_ENEMY_STEP=1` to the 120 Hz candidate and scales
 
 With the [seeded spawn and handoff](map60-replay.md#repeating-the-first-enemys-patrol), the two rates first lost ground contact at nearly the same position. The JP v32 player's hurt handler `0289EA98` reads elapsed updates at controller offset `1EC` and compares them against the game's timeout at `102B76AC`. At 120 Hz that comparison expired in midair. The Rust transformer now converts the elapsed count to original gameplay ticks at its read site (`0289EAB8`). Ground and terrain checks still run on each update.
 
-The following captures used two independent native Linux binaries on SteamOS. We compiled the Rust transformer and its resulting hurt handler directly on the host and linked the handler against the symbols from the pinned diagnostic executable. Each process used its own save and cache. All three captures held right through the first hit, with no jump input during the reaction. Action sequences below start at the first airborne sample.
+The [per-update recordings](evidence/hit-recovery.csv) include positions, grounded flags, actions and elapsed updates from both binaries. The captures used two independent native Linux binaries on SteamOS. We compiled the Rust transformer and its resulting hurt handler directly on the host and linked the handler against the symbols from the pinned diagnostic executable. Each process used its own save and cache. All three captures held right through the first hit, with no jump input during the reaction. Action sequences below start at the first airborne sample.
 
 | First hit in 1-1 | 60 Hz control | Previous 120 | Corrected 120 |
 | --- | ---: | ---: | ---: |

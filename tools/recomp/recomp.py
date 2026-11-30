@@ -270,6 +270,13 @@ class Recompiler:
                 self.unhandled[str(e)] += 1
                 s = "ppc_unimplemented(c, 0x%08Xu, 0x%08Xu);" % (a, w)
             body.append((a, w, s))
+        if start == 0x02AA82A4 and self.yww_jp_v32:
+            # Map entry requests mode 1 (30 Hz). Mode 0 lets the game's own
+            # timing setter select both its 60 Hz timestep and swap interval.
+            i = (0x02AA82C8 - start) // 4
+            addr, word, _ = body[i]
+            assert word == 0x38600001
+            body[i] = (addr, word, translate(addr, 0x38600000, self))
         if start == 0x02BBA1E8 and self.yww_jp_v32:
             private_gfac_header_frame(body, self)
         if start == 0x02BEC76C and self.yww_jp_v32:

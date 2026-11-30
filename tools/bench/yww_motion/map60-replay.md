@@ -50,3 +50,19 @@ The first enemy spawned at X 54.5 in all three runs. Start the walking measureme
 An earlier startup action (2, substate 1) still took 349.35 ms at 60 Hz and 176.57 ms in the clock-corrected candidate, including scene startup overhead. This experiment covers one controller and a walking state. The full course, audio timing, and visible scanout are still outstanding.
 
 The separate 6250-handoff run with the clock enabled recorded 118.28 player updates, draw roots, and swaps per second, zero hold passes, and P95 / P99 / maximum swap intervals of 8.3 / 11.9 / 36.6 ms. Action 3, substate 0 advanced 1.24003 units in 517.18 ms, matching the control's 1.24003 in 517.16 ms. Enemy X at handoff was 46.31981 versus the control's 56.44004. The player's first loss of ground contact occurred at 926 versus 1819 ms, and travel from 500 to 1000 ms was 3.66661 versus 5.00004 units. Use the spawn and matched-action measurements for the controller comparison. The compound replay has not demonstrated equivalent level behavior.
+
+## Repeating the first enemy's patrol
+
+Independent 60 Hz processes started with the same player position and the same save. Their first patrol lasted 99 and 110 moving updates. In JP v32 the action at `02432980` calls the guest C random-number generator at `024329B8` and uses its remainder to set the patrol duration. Fixing the game's boot seed alone still produced a different action at enemy update 116. Other calls consume the same random stream before the level begins.
+
+For the measured x86-64 acceptance executable, [spawn_replay.gdb](spawn_replay.gdb) sets the guest generator state once at the first Enemy100 update, using the two seed words and initialization flag written by the original game's `srand(812)`. It schedules the existing input and optional 120 Hz handoff 1,652 exchanges later. Run the two modes in separate processes with private save and cache directories, the same startup inputs as above, and `WWHD_NO_HOST_INPUT=1`. Pass the native executable and its usual arguments to GDB on SteamOS:
+
+```sh
+gdb -q -nx -batch -x "$tools/spawn_replay.gdb" --args "$bench/accept4k" --game "$game" --save "$isolated_save" > game.log 2>&1
+rustc --edition=2021 -O "$tools/compare_spawn.rs" -o "$bench/compare_spawn"
+"$bench/compare_spawn" control/game.log candidate/game.log 6251 6250
+```
+
+Supply the handoff frames printed in the two logs. The comparator checks each consecutive pre-handoff sample of the first actor by age, including action, phase, counter and X. It rejects a partial capture. The fixture checks the executable SHA-256 before changing process memory. It uses the diagnostic binary's symbols and layout and runs only when explicitly invoked.
+
+On the SteamOS RX 7900 XT, three independent 4K Vulkan processes (60, 60, and the aligned 120 candidate) matched all 1,652 samples. A fourth control spawned one exchange later and matched the same complete sequence. The last pre-handoff enemy sample was action 31, phase 0, counter 11, X 53.499977. The player's initial position was X 38.500000, Y 63.025002. At the first loss of ground contact the player's X was 54.138317 in both controls and 54.140663 in the candidate. In the candidate the player subsequently recovered horizontal control earlier during the hit reaction. Concurrent runs are used here only for comparing game state.

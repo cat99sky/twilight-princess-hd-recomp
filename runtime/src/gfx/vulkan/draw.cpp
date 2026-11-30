@@ -1699,10 +1699,36 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
     if (binding < 0)
       continue;
     const uint32_t *words = r + texbase + unit * 7;
+    uint32_t samplerId = sh->dec->textureUnitSamplerAssignment[unit];
+    if (samplerId >= 18)
+      throw std::runtime_error("missing texture sampler");
+    if (imageCount >= imageInfos.size())
+      throw std::runtime_error("stage image descriptor capacity exceeded");
+    const uint32_t* samplerWords = r + REGADDR::SQ_TEX_SAMPLER_WORD0_0 +
+                                    ((sh->vertex ? 18 : 0) + samplerId) * 3;
+    auto &info = imageInfos[imageCount++];
+    auto &write = appendWrite(rankPlan.textures[unit]);
+    write.dstBinding = binding;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.pImageInfo = &info;
     auto *s = sampled_texture(words,
                               sh->dec->textureUsesDepthCompare[unit]);
-    if (!s)
-      throw std::runtime_error("missing sampled texture");
+    if (!s) {
+      const bool supported = null_sampled_images_enabled();
+      static unsigned reports = 0;
+      if (reports < 8) {
+        ++reports;
+        LOG("[vulkan] unbound sampled image frame=%llu stage=%s shader=%016llX unit=%u binding=%d action=%s",
+            (unsigned long long)(R.frame + 1), sh->vertex ? "vs" : "ps",
+            (unsigned long long)sh->key, unit, binding, supported ? "null-descriptor" : "skip-draw");
+      }
+      if (!supported) return {};
+      // The guest left the resource unbound. A combined descriptor still
+      // requires a valid sampler even when robustness2 permits a null view.
+      info = {sampler(samplerWords, sh->dec->textureUsesDepthCompare[unit], false, false),
+              VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+      continue;
+    }
     upload_surface(s);
     int scaleOffset = sh->uniforms.offset_texScale[unit];
     if (scaleOffset >= 0 && size_t(scaleOffset) + 8 <= supportUniforms.size()) {
@@ -1721,15 +1747,6 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
                        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                        VK_ACCESS_SHADER_READ_BIT);
-    uint32_t samplerId = sh->dec->textureUnitSamplerAssignment[unit];
-    if (samplerId >= 18)
-      throw std::runtime_error("missing texture sampler");
-    uint32_t samplerBase = sh->vertex ? 18 : 0;
-    if (imageCount >= imageInfos.size())
-      throw std::runtime_error("stage image descriptor capacity exceeded");
-    auto &info = imageInfos[imageCount++];
-    const uint32_t* samplerWords = r + REGADDR::SQ_TEX_SAMPLER_WORD0_0 +
-                                    (samplerBase + samplerId) * 3;
     info = {sampler(samplerWords, sh->dec->textureUsesDepthCompare[unit],
                    s->fmt.kind != FormatInfo::FLOAT,
                    !s->gpuWritten && s->mips > 1),
@@ -1745,10 +1762,6 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
           s->sx, s->sy, unsigned(s->gpuWritten), static_cast<unsigned long long>(s->writeSeq),
           unsigned(aliases), words[0], words[1], words[2], words[3], words[4], words[5], words[6]);
     }
-    auto &write = appendWrite(rankPlan.textures[unit]);
-    write.dstBinding = binding;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    write.pImageInfo = &info;
   }
   rprof::mark(rprof::kTextures);
   VkDescriptorBufferInfo streamOutInfo{};
@@ -1897,6 +1910,7 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
     if (span.bytes) memcpy(output + span.storageOffset, mem::ptr(span.guest), span.bytes);
 
   auto stage = bind_stage(r, vs, p.sets[0], p.dynamicUniforms, 1, 1, colors, nullptr, nullptr, drawId, &capture);
+  if (!stage.set) return "unbound-sampled-image";
   const auto cmd = command_buffer();
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pipeline);
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 0, 1, &stage.set,
@@ -2324,7 +2338,9 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
   FeedbackStatsProbe feedbackProbe;
   auto* probe=feedback_stats_enabled()?&feedbackProbe:nullptr;
   auto vres = bind_stage(r, vs, p.sets[0], p.dynamicUniforms, sx, sy, colors, depth, probe, drawId);
+  if (!vres.set) return skipped("unbound-vertex-sampled-image");
   auto pres = bind_stage(r, ps, p.sets[1], p.dynamicUniforms, sx, sy, colors, depth, probe, drawId);
+  if (!pres.set) return skipped("unbound-pixel-sampled-image");
   // Texture uploads, feedback copies, and sampling transitions above may have
   // ended the previous pass. Reuse only its exact active attachment set.
   bool reusePass = R.rendering && R.passTracked && R.passColors == colors &&

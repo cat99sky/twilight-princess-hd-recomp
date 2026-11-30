@@ -55,6 +55,8 @@ namespace gx2 { uint64_t flips_presented(); void checkpoint_vulkan_caches(); }
 
 namespace gfxvk {
 Renderer R;
+static bool nullSampledImages = false;
+bool null_sampled_images_enabled() { return nullSampledImages; }
 namespace {
 bool perf_enabled() {
   static const bool enabled = std::getenv("WWHD_VK_STATS") != nullptr;
@@ -1936,6 +1938,12 @@ static void init_device(std::vector<const char *> extensions,
   // VkPhysicalDeviceVulkan12Features: Vulkan 1.2 devices and newer
   const bool vulkan12 = deviceApi >= VK_API_VERSION_1_2;
   void **tail = &features.pNext;
+  VkPhysicalDeviceRobustness2FeaturesEXT robustness2{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+  if (has_extension(des, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME)) {
+    *tail = &robustness2;
+    tail = &robustness2.pNext;
+  }
   if (vulkan12) {
     *tail = &available12;
     tail = &available12.pNext;
@@ -1984,6 +1992,15 @@ static void init_device(std::vector<const char *> extensions,
   f13.dynamicRendering = fdr.dynamicRendering = VK_TRUE;
   void *chain = R.dynamicRenderingKHR ? static_cast<void *>(&fdr) : &f13;
   tail = R.dynamicRenderingKHR ? &fdr.pNext : &f13.pNext;
+  VkPhysicalDeviceRobustness2FeaturesEXT enabledRobustness2{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+  nullSampledImages = robustness2.nullDescriptor == VK_TRUE;
+  if (nullSampledImages) {
+    de.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+    enabledRobustness2.nullDescriptor = VK_TRUE;
+    *tail = &enabledRobustness2;
+    tail = &enabledRobustness2.pNext;
+  }
   if (vulkan12) {
     *tail = &enabled12;
     tail = &enabled12.pNext;

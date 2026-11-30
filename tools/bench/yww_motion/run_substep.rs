@@ -11,6 +11,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     // At each site the operand is a rate, or a change of rate, per original tick.
     // Apply dt once at that site, before velocity or acceleration is clamped.
     let sites = [
+        // Action 27 reads elapsed updates before testing its airborne recovery timeout.
+        ("0289EAB8: 83DF01EC", "ld32("),
         ("02886234: EFFF082A", "c->f[1].ps0);"),
         ("028862D4: EFFF0828", "c->f[1].ps0);"),
         ("02886340: ED60573A", "c->f[0].ps0 *"),

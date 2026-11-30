@@ -14,7 +14,10 @@ from pathlib import Path
 image = Path(gdb.current_progspace().filename)
 with image.open('rb') as f:
     digest = hashlib.file_digest(f, 'sha256').hexdigest()
-if digest != '4ac8db5654fc066be64f4512cdaee30da1e58cd53e4c783d741035eafcb11374':
+if digest not in {
+    '4ac8db5654fc066be64f4512cdaee30da1e58cd53e4c783d741035eafcb11374',
+    '03d1b52506fc48fa31f859b66eb8c3f8643d42a4ffb923435bdc17a7ea35e90a',
+}:
     raise gdb.GdbError('Expected the JP v32 4K acceptance executable')
 end
 tbreak *f_02431AEC
@@ -28,7 +31,7 @@ def read_u32(address, order):
 cpu = int(gdb.parse_and_eval('$rdi'))
 if read_u32(cpu + 0x80, 'little') != 0x0249D6EC:
     raise gdb.GdbError('Unexpected caller at first Enemy100 update')
-spawn = int(gdb.parse_and_eval('*(unsigned long long*)&\'_ZN6interpL7g_stepsE\''))
+spawn = int(gdb.parse_and_eval("*(unsigned long long*)&'_ZN6interpL7g_stepsE'"))
 # Process-local compiled immediate in the diagnostic pad handoff.
 gate = 0x5D1291
 if bytes(inf.read_memory(gate-2, 6)) != bytes.fromhex('483d6a180000'):

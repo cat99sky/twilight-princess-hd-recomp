@@ -52,3 +52,19 @@ The [native map replay and action-clock measurements](map60-replay.md) use the 6
 In separate runs the JP v32 virtual table identified the first enemy as `Enemy100Object`. The existing runtime trace `WWHD_WATCH=0243babc WWHD_WATCH_EXPR=3+a0 WWHD_WATCH_LIMIT=8000` recorded its X position at callback entry. Group records by guest object and match the preceding swap marker to the player trace. The first instance was `2A59B930` in these runs. From approximately 1000 to 1350 ms, it moved left by 0.42001 units in the original run and 0.84002 in the player-only candidate. The starting positions already differed when the timed pad trace began.
 
 An optional third run adds `YWW_ENEMY_STEP=1` to the 120 Hz candidate and scales the two movement requests prepared by the shared enemy collision routine at `02496818` and `02496838`. In the same interval this enemy remained at X 53.44018. The player's first airborne sample before the A press occurred at 1551.98 ms (original), 1451.90 ms (player-only) and 1643.76 ms (with enemy scaling). This trial moves the first encounter to the other side of the reference time. Reproducing the enemy's movement and idle state transitions from spawn is still necessary. The separate switch allows repeating this negative result without enabling it in the player benchmark.
+
+## Hit reaction after the first enemy contact
+
+With the [seeded spawn and handoff](map60-replay.md#repeating-the-first-enemys-patrol), the two rates first lost ground contact at nearly the same position. The JP v32 player's hurt handler `0289EA98` reads elapsed updates at controller offset `1EC` and compares them against the game's timeout at `102B76AC`. At 120 Hz that comparison expired in midair. The Rust transformer now converts the elapsed count to original gameplay ticks at its read site (`0289EAB8`). Ground and terrain checks still run on each update.
+
+The following captures used two independent native Linux binaries on SteamOS. We compiled the Rust transformer and its resulting hurt handler directly on the host and linked the handler against the symbols from the pinned diagnostic executable. Each process used its own save and cache. All three captures held right through the first hit, with no jump input during the reaction. Action sequences below start at the first airborne sample.
+
+| First hit in 1-1 | 60 Hz control | Previous 120 | Corrected 120 |
+| --- | ---: | ---: | ---: |
+| X at first airborne sample | 54.138317 | 54.140663 | 54.140663 |
+| Action after hit (27) | 21 at update 22 | 20 at update 35 | 21 at update 44 |
+| Elapsed updates to first grounded sample | 22 | 44 | 44 |
+| X on landing | 51.952351 | 52.221062 | 51.947697 |
+| Peak Y | 64.555000 | 64.553429 | 64.553429 |
+
+Running the updated binary at 60 Hz reproduced the original action sequence, landing position and peak height. At 120 the landing X error fell from 0.268711 to 0.004654. Further along the no-jump replay, the 120 player briefly lost ground contact again at X 60.525 where the 60 control remained grounded. These results cover the hit reaction.

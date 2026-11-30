@@ -46,3 +46,5 @@ The first enemy spawned at X 54.5 in all three runs. Start the walking measureme
 | Following pause (action 31, substate 1) | 266.92 ms | 133.44 ms | 267.10 ms |
 
 An earlier startup action (2, substate 1) still took 349.35 ms at 60 Hz and 176.57 ms in the clock-corrected candidate, including scene startup overhead. This experiment covers one controller and a walking state. The full course, audio timing, and visible scanout are still outstanding.
+
+The separate 6250-handoff run with the clock enabled recorded 118.28 player updates, draw roots, and swaps per second, zero hold passes, and P95 / P99 / maximum swap intervals of 8.3 / 11.9 / 36.6 ms. Action 3, substate 0 advanced 1.24003 units in 517.18 ms, matching the control's 1.24003 in 517.16 ms. Enemy X at handoff was 46.31981 versus the control's 56.44004. The player's first loss of ground contact occurred at 926 versus 1819 ms, and travel from 500 to 1000 ms was 3.66661 versus 5.00004 units. Use the spawn and matched-action measurements for the controller comparison. The compound replay has not demonstrated equivalent level behavior.

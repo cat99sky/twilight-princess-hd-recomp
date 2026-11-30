@@ -1,5 +1,7 @@
 # World 1 and 1-1 on the Japanese 60 Hz map build
 
+The [visible 4K acceptance run](visible-1-1.md) extends the timed pad replay to forty seconds and measures compositor presentation and PCM output.
+
 Apply the [v32 native map change](https://github.com/cat99sky/twilight-princess-hd-recomp/pull/8) to the diagnostic build. Start both cases at the game's 60 Hz rate. Use the 812-bead isolated save and the 4K Vulkan configuration from the [motion baseline](wall-clock.md).
 
 The following process-local inputs take the player to 1-1 from that save. Each range includes both endpoints.

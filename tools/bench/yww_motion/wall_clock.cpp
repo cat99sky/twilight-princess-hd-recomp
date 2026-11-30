@@ -34,6 +34,11 @@ static bool env_is(const char *key, const char *expected) {
     return value && std::strcmp(value, expected) == 0;
 }
 
+static bool long_replay() {
+    static const bool enabled = env_is("YWW_BENCH_LONG_REPLAY", "1");
+    return enabled;
+}
+
 #ifdef YWW_BENCH_HALF_STEP
 static thread_local uint32_t physics_handle, motion_controller;
 extern "C" void __real_f_02312E74(Cpu *);
@@ -88,6 +93,30 @@ static uint64_t monotonic_ns() {
     return uint64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
 }
 
+#ifdef YWW_BENCH_AUDIO_CLOCK
+extern void real_audio_push(const int16_t *, int) asm("__real__ZN5audio4pushEPKsi");
+extern void timed_audio_push(const int16_t *, int) asm("__wrap__ZN5audio4pushEPKsi");
+void timed_audio_push(const int16_t *pcm, int count) {
+    real_audio_push(pcm, count);
+    const auto start = origin.load();
+    if (!start || count <= 0) return;
+    const auto elapsed = monotonic_ns() - start;
+    if (elapsed > 41000000000ULL) return;
+    static thread_local uint64_t frames = 0, next = 0;
+    static thread_local int peak = 0;
+    frames += count;
+    for (int i = 0; i < count * 2; ++i) {
+        const int level = std::abs(static_cast<int>(pcm[i]));
+        if (level > peak) peak = level;
+    }
+    if (elapsed >= next) {
+        std::fprintf(stderr, "[audio-clock] %" PRIu64 " %" PRIu64 " %d\n", elapsed, frames, peak);
+        next = elapsed + 500000000;
+        peak = 0;
+    }
+}
+#endif
+
 // Enable the recompiler's existing debug store path before guest threads start.
 // Only the active player callback and the four watched fields produce a record.
 __attribute__((constructor)) static void enable_store_watch() {
@@ -128,6 +157,11 @@ input::PadState timed_pad_read(int channel) {
     pad.ly = 0;
     const double press = standing_jump ? 300 : 2750;
     pad.buttons = ms >= press && ms < press + 720 ? input::kA : 0;
+    if (long_replay() && ms >= 5600) {
+        pad.lx = ms < 40500 ? 1.0f : 0.0f;
+        const auto phase_ms = static_cast<uint64_t>(ms - 5600) % 1400;
+        pad.buttons = ms < 40500 && phase_ms < 1000 ? input::kA : 0;
+    }
     static thread_local int previous = -1;
     const int mask = (pad.lx > 0) + 2 * (pad.buttons != 0);
     if (mask != previous) {
@@ -176,7 +210,7 @@ extern "C" void __wrap_ppc_dispatch(Cpu *c) {
     motion_controller = controller_part ? ld32(controller_part + 0x28) : 0;
 #endif
     const double ms = (monotonic_ns() - start) / 1e6;
-    if (ms > 5600) {
+    if (ms > (long_replay() ? 40500 : 5600)) {
         __real_ppc_dispatch(c);
         return;
     }
@@ -185,7 +219,7 @@ extern "C" void __wrap_ppc_dispatch(Cpu *c) {
         std::abort();
     }
     frame = exchange_number();
-    player = object;
+    player = ms <= 5600 ? object : 0;
     __real_ppc_dispatch(c);
     player = 0;
     fprintf(stderr, "[contact] %u %.4f %08x %.7f %.7f %02x %02x %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",

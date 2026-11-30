@@ -51,6 +51,9 @@
 #include <vulkan/vulkan_beta.h>
 
 namespace gx2 { uint64_t flips_presented(); void checkpoint_vulkan_caches(); }
+#ifdef YWW_BENCH_WAYLAND_PRESENT
+void yww_bench_present(SDL_Window *, uint64_t);
+#endif
 #include "../../interp.h"
 
 namespace gfxvk {
@@ -1225,6 +1228,16 @@ static void present(Screen &s) {
   pi.swapchainCount = 1;
   pi.pSwapchains = &s.swapchain;
   pi.pImageIndices = &index;
+#ifdef YWW_BENCH_WAYLAND_PRESENT
+  if (&s == &R.tv) {
+    static VkExtent2D reported{};
+    if (reported.width != s.swapExtent.width || reported.height != s.swapExtent.height) {
+      reported = s.swapExtent;
+      LOG("[display-extent] %u %u", reported.width, reported.height);
+    }
+    ::yww_bench_present(s.window, R.frame + 1);
+  }
+#endif
   VkResult pr = timed_call(timing.present, [&] {
     return vkQueuePresentKHR(R.queue, &pi);
   }, rprof::kWaitPresent);
@@ -2117,7 +2130,20 @@ void init() {
   const SDL_WindowFlags windowFlags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE |
                                       (hidden_windows() ? SDL_WINDOW_HIDDEN : 0);
 #endif
-  R.tv.window = SDL_CreateWindow("Twilight Princess HD — Vulkan", 1280, 720, windowFlags);
+  int tvWidth = 1280, tvHeight = 720;
+#if defined(__linux__) && !defined(__ANDROID__)
+  // Gamescope can configure an xdg toplevel with a size of 0x0. Supply the
+  // requested fullscreen desktop size so SDL allocates a native-size surface.
+  if (gfx::display_start_fullscreen(false, hidden_windows()) &&
+      SDL_strcmp(SDL_GetCurrentVideoDriver(), "wayland") == 0) {
+    const SDL_DisplayMode *desktop = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
+    if (desktop && desktop->w > 0 && desktop->h > 0) {
+      tvWidth = desktop->w;
+      tvHeight = desktop->h;
+    }
+  }
+#endif
+  R.tv.window = SDL_CreateWindow("Twilight Princess HD — Vulkan", tvWidth, tvHeight, windowFlags);
   if (!R.tv.window)
     throw std::runtime_error(SDL_GetError());
 #ifdef __ANDROID__

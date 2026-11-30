@@ -1,6 +1,6 @@
 # JP v32 native motion substep experiment
 
-This diagnostic build advances the first player's movement on each real game update in World 1-1 on the RX 7900 XT. The integration interval is half of an original gameplay tick. It acts on a player's acceleration, velocity and requested displacement before terrain contact resolution. The runnable Steam library build uses its original timing.
+This diagnostic build advances the first player's movement on each real game update in World 1-1 on the RX 7900 XT. The integration interval is half of an original gameplay tick. It acts on a player's acceleration, velocity and requested displacement before terrain contact resolution. The SteamOS library now defaults to the playable native 120 Hz build. Set `YWW_FPS=60 %command%` in Steam launch options for the 60 Hz baseline. [Deployment and hardware verification](https://github.com/cat99sky/steamos/blob/e2789f37/scripts/yww/README.md)
 
 ## Reproduce
 

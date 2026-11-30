@@ -1,5 +1,6 @@
 // Japanese YWW v32 diagnostic executable only. Linker switches are in wall-clock.md.
 #include "input.h"
+#include "interp.h"
 #include "ppc.h"
 
 #include <atomic>
@@ -8,6 +9,10 @@
 #include <cstdlib>
 #include <ctime>
 #include <cstring>
+
+#ifndef YWW_BENCH_START_FRAME
+#define YWW_BENCH_START_FRAME 6250
+#endif
 
 extern "C" void __real_ppc_dispatch(Cpu *);
 extern uint64_t exchange_number() asm("_ZN6interp11logic_stepsEv");
@@ -34,10 +39,23 @@ static thread_local uint32_t physics_handle, motion_controller;
 extern "C" void __real_f_02312E74(Cpu *);
 
 static bool candidate_enabled() {
-    static const bool active = env_is("YWW_HALF_MOVE", "1") && env_is("WWHD_INTERP", "1") &&
-                               env_is("WWHD_INTERP_FPS", "120");
-    return active;
+    static const bool requested = env_is("YWW_HALF_MOVE", "1") && env_is("WWHD_INTERP_FPS", "120");
+    return requested && interp::mode() && interp::fps() == 120;
 }
+
+#ifdef YWW_BENCH_ENEMY_CLOCK
+extern "C" void __real_f_02192154(Cpu *);
+
+// The JP v32 Enemy100 action controller calls this state machine once per
+// update. Its caller overwrites r3 and r4 immediately on return. Preserve
+// one-shot events and integer action ticks together at their original rate.
+extern "C" void __wrap_f_02192154(Cpu *c) {
+    static const bool requested = env_is("YWW_ENEMY_CLOCK", "1");
+    if (c->lr == 0x02431B08 && requested && candidate_enabled() &&
+        (exchange_number() & 1u)) return;
+    __real_f_02192154(c);
+}
+#endif
 
 extern "C" double yww_bench_step(unsigned controller) {
     return candidate_enabled() && controller && controller == motion_controller ? 0.5 : 1.0;
@@ -91,10 +109,19 @@ extern "C" void __wrap_ppc_watch_store(uint32_t ea, uint32_t value, int width) {
 
 input::PadState timed_pad_read(int channel) {
     auto pad = original_pad_read(channel);
-    if (channel != 0 || exchange_number() < 6250) return pad;
+    if (channel != 0 || exchange_number() < YWW_BENCH_START_FRAME) return pad;
     const auto now = monotonic_ns();
     uint64_t start = origin.load();
-    if (!start && origin.compare_exchange_strong(start, now)) start = now;
+    if (!start && origin.compare_exchange_strong(start, now)) {
+        start = now;
+#ifdef YWW_BENCH_HALF_STEP
+        if (env_is("YWW_ALIGNED_START", "1") && env_is("YWW_HALF_MOVE", "1") &&
+            env_is("WWHD_INTERP", "0") && env_is("WWHD_INTERP_FPS", "120")) {
+            interp::set_fps(120);
+            interp::set_mode(1);
+        }
+#endif
+    }
     const double ms = now >= start ? (now - start) / 1e6 : 0.0;
     static const bool standing_jump = env_is("YWW_STANDING_JUMP", "1");
     pad.lx = !standing_jump && ms >= 100 && ms < 5300 ? 1.0f : 0.0f;
@@ -125,6 +152,18 @@ extern "C" void __wrap_imp_gx2_GX2SwapScanBuffers(Cpu *c) {
 
 extern "C" void __wrap_ppc_dispatch(Cpu *c) {
     if (c->pc == 0x02BD89A0) ++draw_roots;
+    static const bool trace_enemy = env_is("YWW_ENEMY_TRACE", "1");
+    if (trace_enemy && c->pc == 0x02431AEC && c->lr == 0x0249D6EC) {
+        const auto controller = c->r[3];
+        __real_ppc_dispatch(c);
+        const auto enemy = ld32(controller + 0x60);
+        if (enemy) {
+            fprintf(stderr, "[enemy] %" PRIu64 " %08x %08x %u %u %u %.6f\n",
+                    exchange_number(), enemy, controller, ld32(controller + 0x30),
+                    ld32(controller + 0x4c), ld32(controller + 0x58), ldf32(enemy + 0xa0));
+        }
+        return;
+    }
     const auto start = origin.load();
     if (c->pc != 0x028F5C9C || c->lr != 0x02BD7C88 || !start) {
         __real_ppc_dispatch(c);

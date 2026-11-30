@@ -47,6 +47,8 @@ A separate candidate replay captured the 3840Ã—2160 TV images at GX2 swaps 6320â
 
 ## First moving enemy
 
+The [native map replay and action-clock measurements](map60-replay.md) use the 60 Hz world map and start both captures at the same nominal rate. They include the subsequent Enemy100 clock correction.
+
 In separate runs the JP v32 virtual table identified the first enemy as `Enemy100Object`. The existing runtime trace `WWHD_WATCH=0243babc WWHD_WATCH_EXPR=3+a0 WWHD_WATCH_LIMIT=8000` recorded its X position at callback entry. Group records by guest object and match the preceding swap marker to the player trace. The first instance was `2A59B930` in these runs. From approximately 1000 to 1350 ms, it moved left by 0.42001 units in the original run and 0.84002 in the player-only candidate. The starting positions already differed when the timed pad trace began.
 
 An optional third run adds `YWW_ENEMY_STEP=1` to the 120 Hz candidate and scales the two movement requests prepared by the shared enemy collision routine at `02496818` and `02496838`. In the same interval this enemy remained at X 53.44018. The player's first airborne sample before the A press occurred at 1551.98 ms (original), 1451.90 ms (player-only) and 1643.76 ms (with enemy scaling). This trial moves the first encounter to the other side of the reference time. Reproducing the enemy's movement and idle state transitions from spawn is still necessary. The separate switch allows repeating this negative result without enabling it in the player benchmark.

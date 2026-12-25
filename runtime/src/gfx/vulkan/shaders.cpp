@@ -82,10 +82,14 @@ struct DiskShader {
     std::string source;
     std::vector<uint32_t> words;
     bool vertex;
-    bool fromDisk = false, used = false;
     size_t record_bytes() const { return 20 + source.size() + words.size() * 4; }
 };
-std::unordered_map<uint64_t, DiskShader> diskShaders;
+// Immutable shader data may outlive a render-thread cache eviction while being saved.
+struct DiskEntry {
+    std::shared_ptr<const DiskShader> shader;
+    bool fromDisk, used;
+};
+std::unordered_map<uint64_t, DiskEntry> diskShaders;
 std::vector<uint64_t> evictionCandidates;
 std::string diskPath;
 bool diskInitialized = false, diskDirty = false;
@@ -120,7 +124,7 @@ bool cache_spirv_valid(const std::vector<uint32_t>& words) {
     return words.size()>5;
 }
 bool decode_disk_cache(const std::vector<uint8_t>& file,
-                      std::unordered_map<uint64_t,DiskShader>& result) {
+                      std::unordered_map<uint64_t,DiskEntry>& result) {
     // 8-byte schema, fingerprint, payload length, checksum, record count.
     if(file.size()<40 || file.size()>maxCacheBytes || memcmp(file.data(),"WWVKSC02",8)) return false;
     size_t pos=8; uint64_t fingerprint,length,checksum,count;
@@ -128,7 +132,7 @@ bool decode_disk_cache(const std::vector<uint8_t>& file,
        !cache_take(file,pos,length,8) || length!=file.size()-40 ||
        !cache_take(file,pos,checksum,8) || checksum!=cache_checksum(file.data()+40,file.size()-40) ||
        !cache_take(file,pos,count,8) || count>maxCacheEntries) return false;
-    std::unordered_map<uint64_t,DiskShader> decoded;
+    std::unordered_map<uint64_t,DiskEntry> decoded;
     for(uint64_t i=0;i<count;++i) {
         uint64_t key,stage,sourceLength,wordCount;
         if(!cache_take(file,pos,key,8) || !cache_take(file,pos,stage,4) || stage>1 ||
@@ -137,7 +141,6 @@ bool decode_disk_cache(const std::vector<uint8_t>& file,
            sourceLength>file.size()-pos || wordCount>(file.size()-pos-sourceLength)/4) return false;
         DiskShader entry;
         entry.vertex=stage!=0;
-        entry.fromDisk=true;
         entry.source.assign(reinterpret_cast<const char*>(file.data()+pos),size_t(sourceLength));
         pos+=sourceLength;
         entry.words.reserve(size_t(wordCount));
@@ -145,7 +148,9 @@ bool decode_disk_cache(const std::vector<uint8_t>& file,
             uint64_t word; if(!cache_take(file,pos,word,4)) return false;
             entry.words.push_back(uint32_t(word));
         }
-        if(!cache_spirv_valid(entry.words) || !decoded.emplace(key,std::move(entry)).second) return false;
+        if(!cache_spirv_valid(entry.words)) return false;
+        auto shader = std::make_shared<const DiskShader>(std::move(entry));
+        if(!decoded.emplace(key, DiskEntry{std::move(shader), true, false}).second) return false;
     }
     if(pos!=file.size()) return false;
     result=std::move(decoded); return true;
@@ -821,9 +826,9 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
     uint64_t spirvKey=cache_checksum(reinterpret_cast<const uint8_t*>(shader->glsl.data()),shader->glsl.size()) ^
         cache_fingerprint() ^ (vertex ? 0x9E3779B97F4A7C15ull : 0xD1B54A32D192ED03ull);
     auto cached=diskShaders.find(spirvKey);
-    if(cached!=diskShaders.end() && cached->second.vertex==vertex && cached->second.source==shader->glsl) {
+    if(cached!=diskShaders.end() && cached->second.shader->vertex==vertex && cached->second.shader->source==shader->glsl) {
         cached->second.used=true;
-        shader->spirv=cached->second.words;
+        shader->spirv=cached->second.shader->words;
         if(cached->second.fromDisk) ++stats.diskHits;
         else ++stats.spirvReuseHits;
     } else {
@@ -834,7 +839,7 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
             std::chrono::steady_clock::now()-compileStart).count();
         if(shader->glsl.size()<=maxSourceBytes &&
            cache_spirv_valid(shader->spirv)) {
-            size_t oldBytes=cached==diskShaders.end() ? 0 : cached->second.record_bytes();
+            size_t oldBytes=cached==diskShaders.end() ? 0 : cached->second.shader->record_bytes();
             size_t newBytes=20+shader->glsl.size()+shader->spirv.size()*4;
             auto fits = [&] {
                 return newBytes<=maxCacheBytes-(diskBytes-oldBytes) &&
@@ -847,11 +852,12 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
                 evictionCandidates.pop_back();
                 auto victim=diskShaders.find(key);
                 if(key==spirvKey || victim==diskShaders.end() || victim->second.used) continue;
-                diskBytes-=victim->second.record_bytes();
+                diskBytes-=victim->second.shader->record_bytes();
                 diskShaders.erase(victim);
             }
             if(fits()) {
-                diskShaders.insert_or_assign(spirvKey,DiskShader{shader->glsl,shader->spirv,vertex,false,true});
+                auto compiled = std::make_shared<const DiskShader>(DiskShader{shader->glsl, shader->spirv, vertex});
+                diskShaders.insert_or_assign(spirvKey, DiskEntry{std::move(compiled), false, true});
                 diskBytes=diskBytes-oldBytes+newBytes;
                 ++diskRevision;
                 diskDirty=!diskPath.empty();
@@ -882,14 +888,14 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
 }
 
 namespace {
-using DiskSnapshot = std::vector<std::pair<uint64_t,DiskShader>>;
+using DiskSnapshot = std::vector<std::pair<uint64_t,std::shared_ptr<const DiskShader>>>;
 struct DiskSaveResult { uint64_t revision=0, bytes=0, ns=0; bool saved=false; };
 std::future<DiskSaveResult> diskSaveJob;
 DiskSnapshot snapshot_disk_shaders() {
     auto start=std::chrono::steady_clock::now();
     DiskSnapshot snapshot;
     snapshot.reserve(diskShaders.size());
-    for(const auto& entry:diskShaders) snapshot.push_back(entry);
+    for(const auto& [key, entry] : diskShaders) snapshot.emplace_back(key, entry.shader);
     stats.diskSnapshotNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now()-start).count();
     return snapshot;
@@ -908,13 +914,15 @@ DiskSaveResult write_shader_snapshot(DiskSnapshot snapshot,std::string path,uint
     try {
         std::vector<uint8_t> payload;
         size_t expected=0;
-        for(const auto& [key,entry]:snapshot) {
+        for(const auto& [key, shader] : snapshot) {
+            const auto& entry = *shader;
             size_t bytes=entry.record_bytes();
             if(bytes>maxCacheBytes-40-expected) return finish();
             expected+=bytes;
         }
         payload.reserve(expected);
-        for(const auto& [key,entry]:snapshot) {
+        for(const auto& [key, shader] : snapshot) {
+            const auto& entry = *shader;
             cache_put(payload,key,8); cache_put(payload,entry.vertex,4);
             cache_put(payload,entry.source.size(),4); cache_put(payload,entry.words.size(),4);
             payload.insert(payload.end(),entry.source.begin(),entry.source.end());

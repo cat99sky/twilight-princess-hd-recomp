@@ -1168,7 +1168,7 @@ HLE(gx2, GX2SwapScanBuffers) {
         auto now = std::chrono::steady_clock::now();
         double s = std::chrono::duration<double>(now - last).count();
         last = now;
-        LOG("[gx2] frame %llu, %.1f swaps/s, swap interval %u, draws %llu", (unsigned long long)g_swap_count, 300 / s, g_swap_interval, g_stat_draws.load(std::memory_order_relaxed));
+        LOG("[gx2] frame %llu, %.1f swaps/s, swap interval %u, draws %llu", (unsigned long long)g_swap_count, 300 / s, g_swap_interval, (unsigned long long)g_stat_draws.load(std::memory_order_relaxed));
         if (getenv("WWHD_SCHED_STATS")) threads::report_sched();
     }
 }

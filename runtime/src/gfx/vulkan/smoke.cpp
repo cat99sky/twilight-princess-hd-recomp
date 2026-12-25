@@ -614,6 +614,18 @@ int renderer_smoke_test() {
   compact_fetch_layout_check();
   upload_arena_check();asynchronous_submission_check();buffer_cache_check();set_res_scale(1);latch_res_scale();
   {
+   for (int kind=0;kind<3;++kind) {
+     auto& fallback=zero_texture(1,kind==1,kind==2);
+     auto bytes=read_image(fallback,fallback.aspect,4);
+     require(bytes==std::vector<uint8_t>(4,0),"fallback image must be zeroed");
+     require(zero_texture(1,kind==1,kind==2).view==fallback.view,"fallback reuse");
+   }
+   require(zero_texture(5,false,false).viewType==VK_IMAGE_VIEW_TYPE_2D_ARRAY,"fallback array");
+   auto full=stream_scratch(8192), small=stream_scratch(128);
+   require(full.buffer==small.buffer && small.size==128 && small.mapped,"stream scratch range");
+   reset_feedback_images();
+   flush();
+   fprintf(stderr,"[renderer smoke] unbound image fallback and stream storage reuse passed\n");
    Image upload(16,16,0x1a,false,2,2);
    upload.s.addr=mem::host_alloc(65536,256);upload.s.mipAddr=mem::host_alloc(65536,256);
    const uint8_t rgba[4]={17,34,51,255};

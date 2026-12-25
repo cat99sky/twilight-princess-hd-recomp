@@ -66,6 +66,10 @@ int main(){
   stateKey(slot,SDL_KMOD_RSHIFT);assert(savedSlot==slot&&saveRequests==2*slot);
  }
  const int saves=saveRequests,loads=loadRequests;
+ SDL_setenv_unsafe("WWHD_GAME_UI_ONLY","1",1);
+ stateKey(2,SDL_KMOD_LSHIFT);stateKey(3,SDL_KMOD_NONE);
+ assert(saveRequests==saves&&loadRequests==loads);
+ SDL_unsetenv_unsafe("WWHD_GAME_UI_ONLY");
  stateKey(1,SDL_KMOD_LSHIFT,true);stateKey(1,SDL_KMOD_NONE,false,controls);
  stateKey(1,SDL_KMOD_LSHIFT,false,nullptr,SDL_EVENT_KEY_UP);
  stateKey(6,SDL_KMOD_NONE);input::set_prompt_window(nullptr);stateKey(1,SDL_KMOD_NONE);

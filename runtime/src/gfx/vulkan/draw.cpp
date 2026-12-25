@@ -1557,7 +1557,7 @@ struct StreamOutCapture {
   std::array<Span, LATTE_NUM_STREAMOUT_BUFFER> slots{};
   Buffer storage{};
   uint32_t verticesPerInstance = 0;
-  ~StreamOutCapture() { if (storage.buffer) defer_buffer(storage); }
+  // Storage is borrowed from the renderer until synchronous writeback.
 };
 
 StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
@@ -1720,13 +1720,15 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
         ++reports;
         LOG("[vulkan] unbound sampled image frame=%llu stage=%s shader=%016llX unit=%u binding=%d action=%s",
             (unsigned long long)(R.frame + 1), sh->vertex ? "vs" : "ps",
-            (unsigned long long)sh->key, unit, binding, supported ? "null-descriptor" : "skip-draw");
+            (unsigned long long)sh->key, unit, binding, supported ? "null-descriptor" : "zero-texture");
       }
-      if (!supported) return {};
-      // The guest left the resource unbound. A combined descriptor still
-      // requires a valid sampler even when robustness2 permits a null view.
-      info = {sampler(samplerWords, sh->dec->textureUsesDepthCompare[unit], false, false),
-              VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+      const bool compare = sh->dec->textureUsesDepthCompare[unit];
+      const bool integer = sh->dec->textureIsIntegerFormat[unit];
+      VkImageView view = VK_NULL_HANDLE;
+      if (!supported)
+        view = zero_texture(uint32_t(sh->dec->textureUnitDim[unit]), integer, compare).view;
+      info = {sampler(samplerWords, compare, integer, false), view,
+              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
       continue;
     }
     upload_surface(s);
@@ -1901,9 +1903,7 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
   auto& p = pipeline(r, vs, nullptr, fs, primitive_topology(prim), colors, nullptr);
   if (!p.pipeline) return "pipeline";
   end_encoder();
-  capture.storage = create_buffer(storageSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-      VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+  capture.storage = stream_scratch(storageSize);
   auto* output = static_cast<uint8_t*>(capture.storage.mapped);
   memset(output, 0, capture.storage.size);
   for (const auto& span : capture.slots)
@@ -2021,7 +2021,62 @@ void trace_stream_out_vertex(uint64_t frame, uint64_t sequence, uint64_t drawId,
       newest->stride, newest->vs, newest->mask, (unsigned long long)(hi - lo));
 }
 } // namespace
-void reset_feedback_images() { reset_feedback_scratch(); }
+// The renderer serializes draws and flushes before reading guest exports.
+// Reuse only that completed storage, and expose only the active descriptor range.
+Buffer stream_scratch(VkDeviceSize bytes) {
+  auto& scratch = R.streamScratch;
+  if (scratch.size < bytes) {
+    auto next = create_buffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (scratch.buffer) defer_buffer(scratch);
+    scratch = next;
+  }
+  Buffer slice = scratch;
+  slice.size = bytes;
+  return slice;
+}
+
+// Devices without nullDescriptor still need a valid view of the shader's type.
+Surface& zero_texture(uint32_t dim, bool integer, bool depth) {
+  if (dim == uint32_t(E_DIM::DIM_2D_MSAA)) dim = uint32_t(E_DIM::DIM_2D);
+  const uint32_t key = dim | (uint32_t(integer) << 8) | (uint32_t(depth) << 9);
+  auto& s = R.zeroTextures[key];
+  if (!s.image) {
+    s.width = s.height = s.pitch = 1;
+    s.dim = dim;
+    s.slices = dim == uint32_t(E_DIM::DIM_CUBEMAP) ? 12 :
+               dim == uint32_t(E_DIM::DIM_2D_ARRAY) ? 2 : 1;
+    s.isDepth = depth;
+    s.format = depth ? 0x0e : integer ? 0x11a : 0x1a;
+    s.fmt = format_info(s.format, depth);
+    create_surface_image(&s, false);
+    end_encoder();
+    transition_image(&s, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    VkImageSubresourceRange range{s.aspect, 0, 1, 0, s.arrayLayers};
+    if (depth) {
+      VkClearDepthStencilValue zero{};
+      vkCmdClearDepthStencilImage(command_buffer(), s.image, s.layout, &zero, 1, &range);
+    } else {
+      VkClearColorValue zero{};
+      vkCmdClearColorImage(command_buffer(), s.image, s.layout, &zero, 1, &range);
+    }
+  }
+  if (s.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+    transition_image(&s, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                     VK_ACCESS_SHADER_READ_BIT);
+  return s;
+}
+
+void reset_feedback_images() {
+  reset_feedback_scratch();
+  if (R.streamScratch.buffer) defer_buffer(R.streamScratch);
+  R.streamScratch = {};
+  for (auto& [_, s] : R.zeroTextures) destroy_surface_image(&s);
+  R.zeroTextures.clear();
+}
 UploadSlice vertex_window_smoke_snapshot(uint32_t binding,uint32_t address,
     uint32_t reservation,uint32_t windowOffset,uint32_t windowLength,
     const void* data,bool poisonUnused) {

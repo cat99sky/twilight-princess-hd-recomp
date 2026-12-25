@@ -1,3 +1,4 @@
+#include <cstring>
 // SDL3 keyboard/gamepad input. Stable key IDs preserve existing controls.json mappings.
 #include "input_sdl.h"
 #include "keycodes.h"
@@ -371,9 +372,11 @@ void handle_event(const SDL_Event& event){
  if(event.type==SDL_EVENT_WINDOW_FOCUS_LOST)release_keys();
  if(getenv("WWHD_NO_HOST_INPUT")&&!test_event(event))return;
  if(overlay_event(event)||test_event(event))return;  // posted test keys reach only the overlay
+ const char* only = std::getenv("WWHD_GAME_UI_ONLY");
+ const bool gameOnly = only && std::strcmp(only, "1") == 0;
  // Save states belong to the game window, not auxiliary controls/text windows.
  if((event.type==SDL_EVENT_KEY_DOWN||event.type==SDL_EVENT_KEY_UP) &&
-    g_prompt_window && event.key.windowID==SDL_GetWindowID(g_prompt_window) &&
+    !gameOnly && g_prompt_window && event.key.windowID==SDL_GetWindowID(g_prompt_window) &&
     event.key.scancode>=SDL_SCANCODE_F1 && event.key.scancode<=SDL_SCANCODE_F5){
   if(event.type==SDL_EVENT_KEY_DOWN && !event.key.repeat){
    const int slot=int(event.key.scancode-SDL_SCANCODE_F1)+1;
@@ -392,7 +395,7 @@ void handle_event(const SDL_Event& event){
    case SDL_SCANCODE_8: action='8';break; case SDL_SCANCODE_6: action='6';break; default:break;
   }
   const bool activate=event.type==SDL_EVENT_KEY_DOWN&&!event.key.repeat;
-  if(action && gfxvk::graphics_hotkey(action,activate)){if(activate)hostui::graphics_changed();return;}
+  if(!gameOnly && action && gfxvk::graphics_hotkey(action,activate)){if(activate)hostui::graphics_changed();return;}
  }
  #ifdef __ANDROID__
  // phones: the controller is the GamePad. Keys don't reach the game: controllers such as the

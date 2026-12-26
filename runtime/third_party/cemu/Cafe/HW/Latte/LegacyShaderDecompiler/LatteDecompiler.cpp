@@ -163,14 +163,21 @@ bool LatteDecompiler_ParseCFInstruction(LatteDecompilerShaderContext* shaderCont
 			cfInstruction.exportBurstCount = (cfWord1 >> 17) & 0xF;
 			// set export source GPR and type
 			cfInstruction.exportSourceGPR = (cfWord0 >> 15) & 0x7F;
+			if (cfInstruction.exportSourceGPR + cfInstruction.exportBurstCount >= LATTE_NUM_GPR)
+			{
+				shaderObj->hasError = true;
+				return false;
+			}
 			return true;
 		}
-		else if (cf_inst23_7 == GPU7_CF_INST_EMIT_VERTEX)
+		else if (cf_inst23_7 >= GPU7_CF_INST_EMIT_VERTEX && cf_inst23_7 <= 0x17)
 		{
 			// this CF instruction is only available when the geometry shader stage is active
 			LatteDecompilerCFInstruction& cfInstruction = instructionList.emplace_back();
-			// set type and address
-			cfInstruction.type = cf_inst23_7;
+			// R700 CF opcodes 0x15 EMIT, 0x16 EMIT_CUT and 0x17 CUT.
+			cfInstruction.type = GPU7_CF_INST_EMIT_VERTEX;
+			cfInstruction.cutAfterEmit = cf_inst23_7 != GPU7_CF_INST_EMIT_VERTEX;
+			cfInstruction.cutOnly = cf_inst23_7 == 0x17;
 			cfInstruction.cfAddr = cfIndex;
 			return true;
 		}
@@ -592,6 +599,11 @@ void LatteDecompiler_ParseALUClause(LatteDecompilerShader* shaderContext, LatteD
 					useLiteralDataXY = true;
 					useLiteralDataZW = true;
 				}
+				if (parserIndex + (useLiteralDataZW ? 2 : 1) > cfInstruction->count)
+				{
+					shaderContext->hasError = true;
+					return;
+				}
 				uint32 literalWords[4] = {0};
 				literalWords[0] = *(uint32*)(programData+(cfInstruction->addr+parserIndex)*8+0);
 				literalWords[1] = *(uint32*)(programData+(cfInstruction->addr+parserIndex)*8+4);
@@ -958,10 +970,20 @@ void LatteDecompiler_ParseClauses(LatteDecompilerShaderContext* decompilerContex
 	{
 		if (cfInstruction.type == GPU7_CF_INST_ALU || cfInstruction.type == GPU7_CF_INST_ALU_PUSH_BEFORE || cfInstruction.type == GPU7_CF_INST_ALU_POP_AFTER || cfInstruction.type == GPU7_CF_INST_ALU_POP2_AFTER || cfInstruction.type == GPU7_CF_INST_ALU_BREAK || cfInstruction.type == GPU7_CF_INST_ALU_ELSE_AFTER)
 		{
+			if (uint64(cfInstruction.addr) * 8 + uint64(cfInstruction.count) * 8 > programSize)
+			{
+				shader->hasError = true;
+				return;
+			}
 			LatteDecompiler_ParseALUClause(shader, &cfInstruction, programData, programSize);
 		}
 		else if (cfInstruction.type == GPU7_CF_INST_TEX)
 		{
+			if (uint64(cfInstruction.addr) * 8 + uint64(cfInstruction.count) * 16 > programSize)
+			{
+				shader->hasError = true;
+				return;
+			}
 			LatteDecompiler_ParseTEXClause(shader, &cfInstruction, programData, programSize);
 		}
 		else if (cfInstruction.type == GPU7_CF_INST_EXPORT || cfInstruction.type == GPU7_CF_INST_EXPORT_DONE)
@@ -1151,6 +1173,8 @@ void LatteDecompiler_DecompileGeometryShader(uint64 shaderBaseHash, uint32* cont
 	else
 	{
 		shaderContext.parsedGSCopyShader = LatteGSCopyShaderParser_parse(gsCopyProgramData, gsCopyProgramSize);
+		if (!shaderContext.parsedGSCopyShader)
+			shader->hasError = true;
 	}
 	for (sint32 i = 0; i < LATTE_NUM_MAX_TEX_UNITS; i++)
 	{
@@ -1159,6 +1183,7 @@ void LatteDecompiler_DecompileGeometryShader(uint64 shaderBaseHash, uint32* cont
 	}
 	// parse & compile
 	_LatteDecompiler_Process(&shaderContext, programData, programSize);
+	delete shaderContext.parsedGSCopyShader;
 	performanceMonitor.gpuTime_shaderCreate.endMeasuring();
 }
 

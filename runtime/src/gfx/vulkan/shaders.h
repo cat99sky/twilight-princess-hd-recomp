@@ -23,6 +23,7 @@ DescriptorRankPlan make_descriptor_rank_plan(const LatteDecompilerShaderResource
 struct Shader {
     uint64_t key = 0;
     uint64_t pipelineId = 0;  // equal for shaders with identical SPIR-V and resource mapping
+    bool geometry = false;
     bool vertex = false;
     LatteDecompilerShader* dec = nullptr;
     LatteDecompilerShaderResourceMapping mapping;
@@ -34,6 +35,14 @@ struct Shader {
     std::string error;
     bool ready() const { return dec && !spirv.empty() && error.empty(); }
 };
+// Stream-only pipelines use ES in set 0 and GS in set 1.
+struct GeometryPair {
+    Shader es, gs;
+    bool direct = false;
+    uint32_t maxVertices = 0;
+};
+GeometryPair* geometry_stream(const uint32_t* regs, LatteFetchShader* fetch, uint64_t fetchKey);
+bool program_hash_smoke_test();
 void select_renderer();
 // Pass the renderer frame to revalidate program bytes once per frame. Omitting
 // it keeps immediate revalidation for standalone callers and shader tools.

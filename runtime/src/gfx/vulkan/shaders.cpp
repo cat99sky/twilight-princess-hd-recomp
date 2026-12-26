@@ -2,6 +2,7 @@
 #include "runtime.h"
 #include "write_watch.h"
 #include "program_hash_cache.h"
+#include "api.h"
 #include "shaders.h"
 #include "mods/cemu_pack.h"
 #include "mods/shader_interface.h"
@@ -1046,8 +1047,10 @@ void pack_uniforms_into(const uint32_t* regs, const Shader& shader,
         for (const auto& group : shader.dec->list_remappedUniformEntries_bufferGroups) {
             uint32_t address = regs[blockBase + group.kcacheBankIdOffset / 4];
             if (!address) continue;
-            for (const auto& entry : group.entries)
+            for (const auto& entry : group.entries) {
+                resolve_stream_range(address + entry.indexOffset, 16);
                 copy(offsets.offset_remapped + entry.mappedIndexOffset, ppc_ptr(address + entry.indexOffset), 16);
+            }
         }
     }
     if (offsets.offset_uniformRegister >= 0)

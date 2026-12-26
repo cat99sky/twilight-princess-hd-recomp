@@ -1566,7 +1566,7 @@ struct StreamOutCapture {
   std::array<Span, LATTE_NUM_STREAMOUT_BUFFER> slots{};
   Buffer storage{};
   uint32_t verticesPerInstance = 0;
-  // Storage is borrowed from the renderer until synchronous writeback.
+  // Mapped coherent storage. The producer and direct vertex consumers own separate fences.
 };
 
 // Slots are laid out in ascending order. Keep the unwritten guest channels,
@@ -1706,6 +1706,7 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
     if (m.uniformBuffersBindingPoint[i] >= 0) {
       uint32_t addr = r[block + i * 7];
       uint32_t size = std::min<uint32_t>(r[block + i * 7 + 1] + 1, 0x10000);
+      if (addr && stream_output_pending()) resolve_stream_range(addr, size);
       uniform(m.uniformBuffersBindingPoint[i], addr ? mem::ptr(addr) : nullptr,
               size, size_t(i), addr);
       if (drawId && sh->vertex)
@@ -1868,6 +1869,43 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
   remember_descriptors(last, layout, out.set, writes.data(), writeCount);
   return out;
 }
+// Cemu's stream-out range forwarding, adapted to our coherent SSBO exports.
+// One fewer producer than submission slots bounds outstanding guest writes.
+// The single graphics queue orders all producers before the last fence.
+struct PendingExport {
+  StreamOutCapture capture;
+  Buffer allocation;
+  size_t submission;
+  uint64_t serial;
+  uint32_t vs;
+  bool trace, bound;
+};
+std::array<PendingExport, 3> pendingExports{};
+size_t exportCount = 0;
+bool streamBatch = false;
+
+bool overlaps(const StreamOutCapture::Span& span, uint32_t addr, uint64_t end) {
+  return span.bytes && span.guest < end && addr < uint64_t(span.guest) + span.bytes;
+}
+
+void submit_exports(const StreamOutCapture& capture, uint32_t vs, bool trace) {
+  VkMemoryBarrier visible{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  visible.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  visible.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+  vkCmdPipelineBarrier(command_buffer(), VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                       VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+                       0, 1, &visible, 0, nullptr, 0, nullptr);
+  const auto slot = R.activeSubmission;
+  const auto allocation = R.streamScratch;
+  R.streamScratch = {};
+  flush_async();
+  pendingExports[exportCount++] = {capture, allocation, slot, R.submissions[slot].serial, vs, trace, false};
+  ++R.streamSubmissions;
+  R.streamBytes += capture.storage.size;
+  if (!streamBatch || !async_stream_enabled() || exportCount == pendingExports.size())
+    finish_stream_output();
+}
+
 // Cemu's SSBO exports index by vertex and instance. For a non-indexed draw
 // this gives each invocation its own record, regardless of raster culling.
 const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t firstVertex,
@@ -1928,8 +1966,10 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
   auto& p = pipeline(r, vs, nullptr, fs, primitive_topology(prim), colors, nullptr);
   if (!p.pipeline) return "pipeline";
   end_encoder();
+  // Seed only after earlier writers of the destination have published.
+  for (const auto& span : capture.slots)
+    if (span.bytes) resolve_stream_range(span.guest, span.bytes);
   capture.storage = stream_scratch(storageSize);
-  auto* output = static_cast<uint8_t*>(capture.storage.mapped);
   seed_stream_output(capture);
 
   auto stage = bind_stage(r, vs, p.sets[0], p.dynamicUniforms, 1, 1, colors, nullptr, nullptr, drawId, &capture);
@@ -1945,7 +1985,9 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
                                     ? instances - 1 : firstVertex + count - 1};
     const uint32_t copied = trim.supported
         ? vertex_prefix_size(r[base + 1] + 1, trim.stride, trim.attributeEnd, extent) : r[base + 1] + 1;
-    auto slice = snapshot(mem::ptr(r[base]), copied, 4);
+    UploadSlice slice;
+    if (!stream_vertex(r[base], copied, slice))
+      slice = snapshot(mem::ptr(r[base]), copied, 4);
     vkCmdBindVertexBuffers(cmd, group.attributeBufferIndex, 1, &slice.buffer, &slice.offset);
   }
 
@@ -1959,40 +2001,11 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
   vkCmdSetScissor(cmd, 0, 1, &scissor);
   vkCmdDraw(cmd, count, instances, firstVertex, 0);
   vkCmdEndRendering(cmd);
-  VkMemoryBarrier readback{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-  readback.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-  readback.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
-                       1, &readback, 0, nullptr, 0, nullptr);
-  // The guest may read these exports immediately. Keep the host barrier
-  // until guest readers can participate in a deferred readback protocol.
-  static const bool traceWait = getenv("WWHD_VK_STATS") != nullptr;
-  const auto started = traceWait ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  flush();
-  if (traceWait) {
-    ++R.streamWaits;
-    R.streamBytes += storageSize;
-    R.streamWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now() - started).count();
-  }
-
-  static unsigned reports = 0;
-  for (uint32_t slot = 0; slot < capture.slots.size(); ++slot) {
-    const auto& span = capture.slots[slot];
-    if (!span.bytes) continue;
-    auto* guest = mem::ptr(span.guest);
-    const bool report = reports < 16 || drawId;
-    const bool changed = report && memcmp(guest, output + span.storageOffset, span.bytes) != 0;
-    memcpy(guest, output + span.storageOffset, span.bytes);
-    buffer_cache_guest_invalidate(5, span.guest, span.bytes);
-    const_cast<uint32_t*>(regs)[mmVGT_STRMOUT_BUFFER_OFFSET_0 + slot * 4] += span.bytes;
-    if (report) {
-      if (reports < 16) ++reports;
-      LOG("[vk] stream-out writeback frame=%llu addr=%08X bytes=%u vs=%08X slot=%u changed=%u",
-          static_cast<unsigned long long>(R.frame + 1), span.guest, span.bytes,
-          regs[mmSQ_PGM_START_VS], slot, unsigned(changed));
-    }
-  }
+  submit_exports(capture, regs[mmSQ_PGM_START_VS], drawId != 0);
+  // GX2 observes advancement when the draw is issued, not on CPU writeback.
+  for (size_t slot = 0; slot < capture.slots.size(); ++slot)
+    if (capture.slots[slot].bytes)
+      const_cast<uint32_t*>(regs)[mmVGT_STRMOUT_BUFFER_OFFSET_0 + slot * 4] += capture.slots[slot].bytes;
   return nullptr;
 }
 
@@ -2054,8 +2067,127 @@ void trace_stream_out_vertex(uint64_t frame, uint64_t sequence, uint64_t drawId,
       newest->stride, newest->vs, newest->mask, (unsigned long long)(hi - lo));
 }
 } // namespace
-// The renderer serializes draws and flushes before reading guest exports.
-// Reuse only that completed storage, and expose only the active descriptor range.
+bool stream_output_pending() { return exportCount != 0; }
+bool async_stream_enabled() {
+  static const bool enabled = [] {
+    const auto* e = getenv("WWHD_VK_STREAM_ASYNC");
+    return !getenv("WWHD_NO_RENDER_THREAD") && (!e || strcmp(e, "0") != 0);
+  }();
+  return enabled;
+}
+void stream_batch(bool enabled) {
+  if (!enabled) finish_stream_output();
+  streamBatch = enabled;
+}
+static void publish_exports(uint64_t preserveBegin, uint64_t preserveEnd) {
+  if (!exportCount) return;
+  const auto& newest = pendingExports[exportCount - 1];
+  const auto& slot = R.submissions[newest.submission];
+  // A reused slot already retired this serial. Do not wait for unrelated
+  // submissions or end the current render pass to read an earlier producer.
+  if (slot.pending && slot.serial == newest.serial) {
+    const auto status = vkGetFenceStatus(R.device, slot.fence);
+    if (status == VK_NOT_READY) {
+      const auto started = std::chrono::steady_clock::now();
+      vk_check(vkWaitForFences(R.device, 1, &slot.fence, VK_TRUE, UINT64_MAX), "stream export fence");
+      R.streamWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now() - started).count();
+      ++R.streamWaits;
+    } else vk_check(status, "stream export fence status");
+  }
+  ++R.streamResolves;
+  static unsigned reports = 0;
+  for (size_t i = 0; i < exportCount; ++i) {
+    auto& pending = pendingExports[i];
+    const auto* output = static_cast<const uint8_t*>(pending.capture.storage.mapped);
+    for (size_t j = 0; j < pending.capture.slots.size(); ++j) {
+      const auto& span = pending.capture.slots[j];
+      if (!span.bytes) continue;
+      auto* guest = mem::ptr(span.guest);
+      const bool report = reports < 16 || pending.trace;
+      const bool changed = report && memcmp(guest, output + span.storageOffset, span.bytes) != 0;
+      const auto* source = output + span.storageOffset;
+      // An explicit CPU flush can arrive while a producer is in flight.
+      // Keep exactly the announced bytes, including an interior overwrite.
+      const auto lo = std::max<uint64_t>(span.guest, preserveBegin);
+      const auto hi = std::min<uint64_t>(uint64_t(span.guest) + span.bytes, preserveEnd);
+      if (lo < hi) {
+        const size_t suffix = hi - span.guest;
+        memcpy(guest, source, lo - span.guest);
+        memcpy(guest + suffix, source + suffix, span.bytes - suffix);
+      } else {
+        memcpy(guest, source, span.bytes);
+      }
+      invalidate(7, span.guest, span.bytes); // vertex, texture and uniform consumers
+      if (report) {
+        if (reports < 16) ++reports;
+        LOG("[vk] stream-out writeback frame=%llu addr=%08X bytes=%u vs=%08X slot=%u changed=%u",
+            static_cast<unsigned long long>(R.frame + 1), span.guest, span.bytes,
+            pending.vs, unsigned(j), unsigned(changed));
+      }
+    }
+    if (pending.bound) {
+      // A producer fence alone cannot retire a buffer read in a later draw.
+      // If already submitted, the next ordered submission is conservative.
+      if (R.recording) R.submissions[R.activeSubmission].streamReturns.push_back(pending.allocation);
+      else defer_buffer(pending.allocation);
+    } else if (R.idleStreams.size() < R.submissions.size() && pending.allocation.size <= (16u << 20))
+      R.idleStreams.push_back(pending.allocation);
+    else defer_buffer(pending.allocation);
+    pending = {};
+  }
+  exportCount = 0;
+}
+
+void finish_stream_output() { publish_exports(0, 0); }
+
+void resolve_stream_range(uint32_t address, uint64_t size, bool cpuOverwrite) {
+  if (!exportCount || !size) return;
+  const uint64_t end = uint64_t(address) + size;
+  if (end > 0x100000000ull) return finish_stream_output();
+  for (size_t i = 0; i < exportCount; ++i)
+    for (auto& span : pendingExports[i].capture.slots)
+      if (overlaps(span, address, end)) return publish_exports(address, cpuOverwrite ? end : 0);
+}
+
+bool stream_vertex(uint32_t address, uint32_t size, UploadSlice& out) {
+  if (!exportCount || !size) return false;
+  const uint64_t end = uint64_t(address) + size;
+  if (end > 0x100000000ull) {
+    finish_stream_output();
+    return false;
+  }
+  PendingExport* match = nullptr;
+  VkDeviceSize offset = 0;
+  for (size_t i = 0; i < exportCount; ++i) {
+    auto& p = pendingExports[i];
+    for (const auto& span : p.capture.slots) {
+      if (!overlaps(span, address, end)) continue;
+      // A partial match, misalignment or two intersecting outputs need the
+      // ordered guest copy. A single fully covered prefix binds directly.
+      if (match || address < span.guest || end > uint64_t(span.guest) + span.bytes ||
+          ((address - span.guest) & 3)) {
+        finish_stream_output();
+        return false;
+      }
+      offset = VkDeviceSize(span.storageOffset) + (address - span.guest);
+      match = &p;
+    }
+  }
+  if (!match) return false;
+  out = {match->allocation.buffer, offset, size, nullptr};
+  match->bound = true;
+  ++R.streamDirect;
+  R.streamDirectBytes += size;
+  return true;
+}
+
+void smoke_stream_submit(Buffer storage, uint32_t address) {
+  StreamOutCapture capture;
+  capture.storage = storage;
+  capture.slots[0] = {address, uint32_t(storage.size), 0, 0};
+  submit_exports(capture, 0, false);
+}
 void stream_seed_smoke_test() {
   const auto guest = mem::host_alloc(64, 256);
   memset(mem::ptr(guest), 0x5a, 64);
@@ -2083,8 +2215,12 @@ void sampler_smoke_test() {
 
 Buffer stream_scratch(VkDeviceSize bytes) {
   auto& scratch = R.streamScratch;
+  if (!scratch.buffer && !R.idleStreams.empty()) {
+    scratch = R.idleStreams.back();
+    R.idleStreams.pop_back();
+  }
   if (scratch.size < bytes) {
-    auto next = create_buffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    auto next = create_buffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
         VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
     if (scratch.buffer) defer_buffer(scratch);
@@ -2129,7 +2265,10 @@ Surface& zero_texture(uint32_t dim, bool integer, bool depth) {
 }
 
 void reset_feedback_images() {
+  finish_stream_output();
   reset_feedback_scratch();
+  for (auto b : R.idleStreams) defer_buffer(b);
+  R.idleStreams.clear();
   if (R.streamScratch.buffer) defer_buffer(R.streamScratch);
   R.streamScratch = {};
   for (auto& [_, s] : R.zeroTextures) destroy_surface_image(&s);
@@ -2178,6 +2317,14 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
       LOG("[vk] frame=%llu draw=%llu skipped=%s cb0=%08X", frame, drawId,
           reason, r[mmCB_COLOR0_BASE]);
   };
+  if (exportCount) {
+    // The fetch shader may use our compact descriptor (up to 64 entries).
+    auto before = R.streamResolves;
+    resolve_stream_range(r[mmSQ_PGM_START_FS] << 8, 4096);
+    for (auto start : {mmSQ_PGM_START_VS, mmSQ_PGM_START_PS})
+      resolve_stream_range(r[start] << 8, uint64_t(r[start+1]) << 3);
+    if (before != R.streamResolves) vk::reset_shader_memoization();
+  }
   if (!count || !instances || ((prim == 0x13 || prim == 0x14) && count < 4))
     return skipped("count");
   bool streamOutWritten = false;
@@ -2281,6 +2428,8 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
   // that original path instead of replacing it with linear host addressing.
   const uint64_t guestReads = prim == 0x12 ? std::max(count, 1u) : count;
   const uint64_t guestBytes = guestReads * (indexType == 4 ? 2 : 4);
+  if (indexAddr && exportCount)
+    resolve_stream_range(indexAddr, guestReads * ((indexType == 0 || indexType == 4) ? 2 : 4));
   const bool guestWrap = indexAddr && (indexType == 4 || indexType == 9) &&
       uint64_t(indexAddr) + guestBytes > 0x100000000ull;
   VkPrimitiveTopology topology;
@@ -2782,13 +2931,15 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
                               uint64_t(addr) + first, uint64_t(addr) + last, bounded);
     }
     UploadSlice b;
-    const bool cached = buffer_cache_enabled() && cached_guest_range(addr, copied, rprof::kUpVertex, b);
+    const bool forwarded = stream_vertex(addr, copied, b);
+    const bool cached = !forwarded && buffer_cache_enabled() &&
+                        cached_guest_range(addr, copied, rprof::kUpVertex, b);
     if (trace)
       LOG("[vk] frame=%llu draw=%llu vertex slot=%u addr=%08X declared=%u prefix=%u "
           "stride=%u rate=%d source=%s", frame, drawId, unsigned(g.attributeBufferIndex),
           addr, size, copied, stride, rate ? int(*rate) : -1,
-          cached ? "buffer-cache" : (copyWindow ? "window" : "snapshot"));
-    if (!cached)
+          forwarded ? "stream-out" : cached ? "buffer-cache" : (copyWindow ? "window" : "snapshot"));
+    if (!cached && !forwarded)
       b = copyWindow
         ? vertex_window_snapshot(g.attributeBufferIndex,addr,copied,
                                  uint32_t(windowBegin),uint32_t(windowEnd-windowBegin))

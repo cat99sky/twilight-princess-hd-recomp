@@ -123,6 +123,8 @@ struct Renderer {
  std::array<uint64_t,7> vertexHistoryDistances{};
  uint64_t vertexDeclaredBytes=0,vertexCopiedBytes=0;
  uint64_t vertexReuseChecks=0,vertexReuseHits=0,vertexReuseBytes=0,vertexReuseCompareNs=0;
+ uint64_t streamSubmissions=0,streamDirect=0,streamDirectBytes=0,streamResolves=0;
+ std::vector<Buffer> idleStreams;
  Buffer streamScratch{};
  std::unordered_map<uint32_t, Surface> zeroTextures;
  std::vector<Buffer> garbageBuffers;
@@ -145,6 +147,7 @@ struct Renderer {
   bool pending=false;
   uint64_t serial=0; // Submission order on the single graphics queue.
   std::vector<UploadBlock> uploadBlocks;
+  std::vector<Buffer> streamReturns;
   std::vector<Buffer> garbageBuffers;
   std::vector<RetiredImage> garbageImages;
   std::vector<bufcache::Region> garbageCacheRegions;
@@ -204,6 +207,10 @@ Surface* surface_from_color_buffer(uint32_t,uint32_t* firstSlice=nullptr,uint32_
 Surface* surface_from_depth_buffer(uint32_t,uint32_t* firstSlice=nullptr,uint32_t* numSlices=nullptr);
 Surface* sampled_texture(const uint32_t*,bool);
 Surface& zero_texture(uint32_t dim, bool integer, bool depth);
+bool stream_vertex(uint32_t address,uint32_t size,UploadSlice& out);
+void smoke_stream_submit(Buffer storage,uint32_t address);
+bool stream_output_pending();
+bool async_stream_enabled();
 Buffer stream_scratch(VkDeviceSize bytes);
 bool null_sampled_images_enabled();
 void upload_surface(Surface*);

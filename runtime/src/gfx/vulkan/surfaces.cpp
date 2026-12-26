@@ -320,6 +320,18 @@ Surface* sampled_texture(const uint32_t* w, bool isDepthSampler) {
 }
 
 
+// GX2 render registers can describe a wider linear stride than the default
+// geometry returned by AddrLib. Include the last slice in watches and queries.
+static uint64_t guest_span(const Surface* s,uint32_t level) {
+    const auto& info=guest_info(s,level);
+    const auto mode=static_cast<Latte::E_HWTILEMODE>(info.hwTileMode);
+    if(level || !s->pitch || s->fmt.compressed ||
+       (mode!=Latte::E_HWTILEMODE::TM_LINEAR_GENERAL && mode!=Latte::E_HWTILEMODE::TM_LINEAR_ALIGNED))
+        return info.surfSize;
+    const uint64_t rows=uint64_t(s->slices-1)*info.height+s->height;
+    return std::max<uint64_t>(info.surfSize,((rows-1)*s->pitch+s->width)*s->fmt.bytesPerBlock);
+}
+
 static void decode_level(Surface* s, uint32_t level, uint32_t base, std::vector<uint8_t>& out, uint32_t& outW,
                          uint32_t& outH, uint32_t& outSlices) {
     const FormatInfo& f = s->fmt;
@@ -382,9 +394,9 @@ static uint64_t sparse_hash(Surface* s) {
         // Keep the default path's original streaming loop, without diagnostics.
         uint64_t h = 0xcbf29ce484222325ull;
         for(uint32_t level = 0; level < s->mips; ++level) {
-            const auto& info = guest_info(s, level);
+            const size_t span = size_t(std::min<uint64_t>(guest_span(s,level),0x100000000ull-mip_base(s,level)));
             const auto* bytes = mem::ptr(mip_base(s, level));
-            size_t size = size_t(info.surfSize), step = std::max<size_t>((size / 256) & ~size_t(7), 8);
+            size_t size = span, step = std::max<size_t>((size / 256) & ~size_t(7), 8);
             size_t offset = 0;
             for(; offset < size && size - offset >= 8; offset += step) {
                 uint64_t value;
@@ -403,11 +415,11 @@ static uint64_t sparse_hash(Surface* s) {
     if(!enabled) {
         uint64_t hash = SparseHashMemo<>::basis;
         for(uint32_t level = 0; level < s->mips; ++level) {
-            const auto& info = guest_info(s, level);
-            const auto counts = sparse_sample_counts(size_t(info.surfSize));
+            const size_t span = size_t(std::min<uint64_t>(guest_span(s,level),0x100000000ull-mip_base(s,level)));
+            const auto counts = sparse_sample_counts(span);
             sparseStats.sampleBytes += counts.bytes;
             sparseStats.mixerWords += counts.words;
-            sparse_sample_words(mem::ptr(mip_base(s, level)), size_t(info.surfSize),
+            sparse_sample_words(mem::ptr(mip_base(s, level)), span,
                 [&](uint64_t value, size_t) {
                     hash = (hash ^ value) * 0x100000001b3ull;
                 });
@@ -421,9 +433,9 @@ static uint64_t sparse_hash(Surface* s) {
     auto runMemo = [&](auto& memo) {
         memo.begin();
         for(uint32_t level = 0; level < s->mips; ++level) {
-            const auto& info = guest_info(s, level);
-            if(collectStats) sparseStats.sampleBytes += sparse_sample_counts(size_t(info.surfSize)).bytes;
-            sparse_sample_words(mem::ptr(mip_base(s, level)), size_t(info.surfSize),
+            const size_t span = size_t(std::min<uint64_t>(guest_span(s,level),0x100000000ull-mip_base(s,level)));
+            if(collectStats) sparseStats.sampleBytes += sparse_sample_counts(span).bytes;
+            sparse_sample_words(mem::ptr(mip_base(s, level)), span,
                 [&](uint64_t value, size_t) { memo.add(value); });
         }
         SparseHashStats discarded;
@@ -1118,6 +1130,11 @@ static void upload_pixels(Surface* s, const std::vector<uint8_t>& packed,
 }
 void upload_surface(Surface* s) {
     if(!s||!s->image||s->gpuWritten)return;
+    // A stream export can alias a sampled image even after this frame's
+    // upload check. Its ordered publication resets the once-per-frame gate.
+    if(stream_output_pending()) {
+        for(uint32_t i=0;i<s->mips;++i)resolve_stream_range(mip_base(s,i),guest_span(s,i));
+    }
     // All callers, including render attachments, share the once-per-frame
     // check. Invalidation resets lastCheckedFrame for writes within a frame.
     if (s->lastCheckedFrame == R.frame) return;
@@ -1133,7 +1150,7 @@ void upload_surface(Surface* s) {
     if(levels>ranges.size())throw std::runtime_error("GX2 texture has too many mip levels");
     for(uint32_t level=0;level<levels;++level) {
         uint32_t base=mip_base(s,level);
-        ranges[level]={base,uint32_t(std::min<uint64_t>(guest_info(s,level).surfSize,0x100000000ull-base))};
+        ranges[level]={base,uint32_t(std::min<uint64_t>(guest_span(s,level),0x100000000ull-base))};
     }
     s->dataSize=ranges[0].second;
     bool full = s->dirty || !s->watched;
@@ -1408,7 +1425,7 @@ static bool invalidation_hits(Surface* s,uint32_t base,uint32_t addr,uint64_t en
     // invalidate it. Count only range checks that actually reset state.
     if(!s->gpuWritten&&s->dirty&&s->lastCheckedFrame==~0ull)return false;
     uint64_t bytes=std::max<uint64_t>(s->dataSize,uint64_t(s->pitch)*s->height*s->fmt.bytesPerBlock);
-    if (s->gpuWritten) bytes=std::max<uint64_t>(bytes,guest_info(s,0).surfSize);
+    if (s->gpuWritten) bytes=std::max<uint64_t>(bytes,guest_span(s,0));
     bool baseHit=uint64_t(base)<end&&uint64_t(addr)<uint64_t(base)+bytes;
     bool mipHit=false;
     if(!baseHit&&s->mipAddr&&s->mips>1) {
@@ -1450,7 +1467,7 @@ static void invalidation_footprint(Surface* s,uint32_t base,uint64_t& lo,uint64_
     lo=0;hi=~uint64_t{0};
     try {
         uint64_t bytes=std::max<uint64_t>(s->dataSize,uint64_t(s->pitch)*s->height*s->fmt.bytesPerBlock);
-        bytes=std::max<uint64_t>(bytes,guest_info(s,0).surfSize);
+        bytes=std::max<uint64_t>(bytes,guest_span(s,0));
         uint64_t l=base,h=uint64_t(base)+bytes;
         if(s->mipAddr&&s->mips>1)
             for(uint32_t level=1;level<s->mips;++level) {
@@ -1460,6 +1477,68 @@ static void invalidation_footprint(Surface* s,uint32_t base,uint64_t& lo,uint64_
         lo=l;hi=h;
     } catch(...) {}
 }
+// The guest packs depth/stencil into one word. Vulkan exposes two independent
+// copy planes. For volumes the selected slice is Z, never an array layer.
+struct OverlayPlane {
+    VkImageAspectFlags aspect;
+    uint32_t offset, guestBytes, hostBytes;
+};
+static VkBufferImageCopy overlay_box(const Surface* s, OverlayPlane p, uint32_t z,
+                                     uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    const bool volume=s->imageType==VK_IMAGE_TYPE_3D;
+    VkBufferImageCopy box{};
+    box.imageSubresource={p.aspect,0,volume?0:z,1};
+    box.imageOffset={int32_t(x),int32_t(y),int32_t(volume?z:0)};
+    box.imageExtent={w,h,1};
+    return box;
+}
+
+// At most the two endpoints of a contiguous flush can split a texel.
+// Read just its native footprint. Downsampling the whole image here would
+// also change unmodified channels of scaled neighbours.
+static std::vector<uint8_t> read_overlay_box(Surface* s,const VkBufferImageCopy& box,uint32_t bytes) {
+    const size_t size=size_t(box.imageExtent.width)*box.imageExtent.height*bytes;
+    std::vector<uint8_t> data(size);
+    auto b=create_readback_buffer(size);
+    try {
+        transition_image(s,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
+        auto cmd=command_buffer();
+        vkCmdCopyImageToBuffer(cmd,s->image,s->layout,b.buffer,1,&box);
+        VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,
+                             1,&barrier,0,nullptr,0,nullptr);
+        flush();
+        memcpy(data.data(),b.mapped,size);
+    } catch(...) { defer_buffer(b);throw; }
+    defer_buffer(b);
+    return data;
+}
+
+// Inverse of formats.cpp convert_row for the packed formats that can be
+// split by a byte-range write. Stencil and raw planes are copied directly.
+static void encode_overlay_pixel(Convert kind,const uint8_t* src,uint8_t* dst,uint32_t bytes) {
+    if(kind==Convert::D24S8 || kind==Convert::D24_R32F) {
+        float depth;
+        memcpy(&depth,src,4);
+        const uint32_t value=std::isfinite(depth)?
+            uint32_t(std::round(std::clamp(double(depth),0.0,1.0)*16777215.0)):0;
+        memcpy(dst,&value,3);
+        return;
+    }
+    auto q=[&](unsigned c,unsigned max){return (src[c]*max+127)/255;};
+    uint16_t packed;
+    switch(kind) {
+    case Convert::RGB565: packed=q(0,31)|(q(1,63)<<5)|(q(2,31)<<11);break;
+    case Convert::RGBA5551: packed=q(0,31)|(q(1,31)<<5)|(q(2,31)<<10)|(q(3,1)<<15);break;
+    case Convert::ABGR1555: packed=(q(0,31)<<11)|(q(1,31)<<6)|(q(2,31)<<1)|q(3,1);break;
+    case Convert::RGBA4: packed=q(0,15)|(q(1,15)<<4)|(q(2,15)<<8)|(q(3,15)<<12);break;
+    default: memcpy(dst,src,bytes);return;
+    }
+    memcpy(dst,&packed,2);
+}
+
 // An explicit CPU + texture flush transfers only the announced guest bytes.
 // A texture barrier alone never discards a GPU producer. Preserve neighbouring
 // pixels in the device image, even for subrectangles in tiled memory.
@@ -1480,10 +1559,14 @@ static void cpu_texture_update(Surface* s,uint64_t begin,uint64_t end) {
         ++g_stat_invalidated_surfaces;
         return;
     }
-    // Only byte-identical colour formats can merge part of a texel without
-    // encoding the host depth/converted format back to the guest layout.
-    if(s->imageType!=VK_IMAGE_TYPE_2D || s->fmt.depth || s->fmt.convert!=Convert::NONE ||
-       s->fmt.hostBytesPerBlock!=bytes || begin>=uint64_t(s->addr)+length)return;
+    if(begin>=uint64_t(s->addr)+length)return;
+    const bool depthLayout=s->fmt.depth || s->fmt.convert==Convert::D24_R32F;
+    const bool d24=s->fmt.convert==Convert::D24S8 || s->fmt.convert==Convert::D24_R32F;
+    const uint32_t depthBytes=s->fmt.pixel==VK_FORMAT_D16_UNORM?2:4;
+    OverlayPlane primary{s->fmt.depth?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT,0,
+                         d24?3u:s->fmt.depth?depthBytes:bytes,
+                         s->fmt.depth?depthBytes:s->fmt.hostBytesPerBlock};
+    OverlayPlane stencil{VK_IMAGE_ASPECT_STENCIL_BIT,d24?3u:4u,1,1};
     // An older linear/sRGB alias must not become the most recent writer
     // while still holding stale neighbouring pixels.
     adopt_newer_alias(s);
@@ -1491,57 +1574,84 @@ static void cpu_texture_update(Surface* s,uint64_t begin,uint64_t end) {
     std::vector<uint8_t> data;
     std::vector<VkBufferImageCopy> copies;
     const auto limit=[&](uint32_t x,uint32_t src,uint32_t dst) {return uint32_t(uint64_t(x)*dst/src);};
-    // Coalesce adjacent pixels into one transfer per run. Read back only
-    // when the caller overwrote fewer than all the channels of a pixel.
-    for(uint32_t z=0;z<s->arrayLayers;++z) {
-        std::vector<uint8_t> old;
-        LatteAddrLib::CachedSurfaceAddrInfo ci{};
-        if(Latte::TM_IsMacroTiled(tm))
-            LatteAddrLib::SetupCachedSurfaceAddrInfo(&ci,z,0,bytes*8,info.pitch,info.height,s->slices,
-                                                    1,tm,false,(s->swizzle>>8)&1,(s->swizzle>>9)&3);
-        for(uint32_t y=0;y<s->height;++y) {
-            uint32_t y0=limit(y,s->height,s->extent.height), y1=limit(y+1,s->height,s->extent.height);
-            if(y1==y0)continue;
-            uint32_t first=0, last=s->width;
-            if(linear_tile_mode(tm)) {
-                // A small linear flush often touches a single row in a large target.
-                const uint64_t row=uint64_t(s->addr)+(uint64_t(z)*info.height+y)*info.pitch*bytes;
-                if(row>=end || row+uint64_t(s->width)*bytes<=begin)continue;
-                if(begin>row)first=uint32_t((begin-row)/bytes);
-                last=uint32_t(std::min<uint64_t>(last,(end-row+bytes-1)/bytes));
-            }
-            std::vector<uint8_t> run;
-            uint32_t start=0;
-            auto finish=[&]() {
-                if(run.empty())return;
-                while(data.size()%4 || data.size()%bytes)data.push_back(0);
-                VkBufferImageCopy c{};
-                c.bufferOffset=data.size();
-                c.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,z,1};
-                c.imageOffset={int32_t(start),int32_t(y0),0};
-                c.imageExtent={uint32_t(run.size()/bytes),y1-y0,1};
-                copies.push_back(c);
-                for(auto row=y0;row<y1;++row)data.insert(data.end(),run.begin(),run.end());
-                run.clear();
-            };
-            for(uint32_t x=first;x<last;++x) {
-                const uint64_t pos=uint64_t(s->addr)+element_offset(info,tm,x,y,z,bytes*8,s->swizzle,&ci,false);
-                if(pos>=end || pos+bytes<=begin || pos+bytes>0x100000000ull) {finish();continue;}
-                auto* pixel=mem::ptr(uint32_t(pos));
-                if(begin>pos || end<pos+bytes) {
-                    if(old.empty())old=read_guest_texels(s,z,s->width,s->height);
-                    auto* merged=old.data()+(size_t(y)*s->width+x)*bytes;
-                    auto lo=std::max(begin,pos)-pos, hi=std::min(end,pos+bytes)-pos;
-                    memcpy(merged+lo,pixel+lo,hi-lo);
-                    pixel=merged;
-                }
-                auto x0=limit(x,s->width,s->extent.width),x1=limit(x+1,s->width,s->extent.width);
-                if(run.empty())start=x0;
-                for(auto col=x0;col<x1;++col)run.insert(run.end(),pixel,pixel+bytes);
-            }
-            finish();
+    auto append=[&](VkBufferImageCopy box,const uint8_t* src,size_t rowBytes,uint32_t stride) {
+        while(data.size()%4 || data.size()%s->fmt.hostBytesPerBlock)data.push_back(0);
+        box.bufferOffset=data.size();
+        copies.push_back(box);
+        for(uint32_t i=0;i<box.imageExtent.height;++i) {
+            data.insert(data.end(),src,src+rowBytes);
+            src+=stride;
         }
-    }
+    };
+    auto update=[&](OverlayPlane plane) {
+        const auto conversion=plane.aspect==VK_IMAGE_ASPECT_STENCIL_BIT ||
+                              s->fmt.convert==Convert::X24_8_32F?Convert::NONE:s->fmt.convert;
+        auto decode=[&](uint8_t* out,const uint8_t* pixel) {
+            if(conversion==Convert::NONE)memcpy(out,pixel,plane.hostBytes);
+            else if(plane.guestBytes==3) {
+                uint8_t packed[4]{};
+                memcpy(packed,pixel,3);
+                convert_row(conversion,packed,out,1);
+            } else convert_row(conversion,pixel,out,1);
+        };
+        std::vector<uint8_t> run;
+        for(uint32_t z=0;z<s->slices;++z) {
+            LatteAddrLib::CachedSurfaceAddrInfo ci{};
+            if(Latte::TM_IsMacroTiled(tm))
+                LatteAddrLib::SetupCachedSurfaceAddrInfo(&ci,z,0,bytes*8,info.pitch,info.height,s->slices,
+                                                        1,tm,depthLayout,(s->swizzle>>8)&1,(s->swizzle>>9)&3);
+            for(uint32_t y=0;y<s->height;++y) {
+                const auto y0=limit(y,s->height,s->extent.height),y1=limit(y+1,s->height,s->extent.height);
+                if(y1==y0)continue;
+                uint32_t first=0,last=s->width;
+                if(linear_tile_mode(tm)) {
+                    const uint64_t row=uint64_t(s->addr)+(uint64_t(z)*info.height+y)*info.pitch*bytes;
+                    if(row>=end || row+uint64_t(s->width)*bytes<=begin)continue;
+                    if(begin>row)first=uint32_t((begin-row)/bytes);
+                    last=uint32_t(std::min<uint64_t>(last,(end-row+bytes-1)/bytes));
+                }
+                uint32_t start=0;
+                auto finish=[&] {
+                    if(run.empty())return;
+                    append(overlay_box(s,plane,z,start,y0,uint32_t(run.size()/plane.hostBytes),y1-y0),
+                           run.data(),run.size(),0);
+                    run.clear();
+                };
+                for(uint32_t x=first;x<last;++x) {
+                    const uint64_t pos=uint64_t(s->addr)+plane.offset+
+                        element_offset(info,tm,x,y,z,bytes*8,s->swizzle,&ci,depthLayout);
+                    const auto stop=pos+plane.guestBytes;
+                    if(pos>=end || stop<=begin || stop>0x100000000ull) {finish();continue;}
+                    const auto x0=limit(x,s->width,s->extent.width),x1=limit(x+1,s->width,s->extent.width);
+                    if(x0==x1)continue;
+                    const auto* pixel=mem::ptr(uint32_t(pos));
+                    if(begin>pos || end<stop) {
+                        finish();
+                        auto box=overlay_box(s,plane,z,x0,y0,x1-x0,y1-y0);
+                        auto native=read_overlay_box(s,box,plane.hostBytes);
+                        const auto lo=std::max(begin,pos)-pos,hi=std::min(end,stop)-pos;
+                        for(size_t i=0;i<native.size();i+=plane.hostBytes) {
+                            uint8_t guest[16]{},converted[16]{};
+                            encode_overlay_pixel(conversion,native.data()+i,guest,plane.guestBytes);
+                            memcpy(guest+lo,pixel+lo,hi-lo);
+                            decode(converted,guest);
+                            memcpy(native.data()+i,converted,plane.hostBytes);
+                        }
+                        const auto stride=(x1-x0)*plane.hostBytes;
+                        append(box,native.data(),stride,stride);
+                    } else {
+                        if(run.empty())start=x0;
+                        uint8_t value[16]{};
+                        decode(value,pixel);
+                        for(auto col=x0;col<x1;++col)run.insert(run.end(),value,value+plane.hostBytes);
+                    }
+                }
+                finish();
+            }
+        }
+    };
+    update(primary);
+    if(s->fmt.stencil)update(stencil);
     if(copies.empty())return;
     transition_image(s,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
     upload_pixels(s,data,copies);

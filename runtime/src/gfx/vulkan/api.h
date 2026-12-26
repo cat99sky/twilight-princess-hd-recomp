@@ -20,6 +20,11 @@ uint64_t frames_completed();
 void with_autorelease_pool(void (*fn)());
 void set_tv_format(uint32_t gx2Format, bool tv);
 void invalidate(uint32_t flags, uint32_t addr, uint32_t size);
+// A render worker batch may forward stream exports to later vertex draws.
+// Inline calls keep immediate visibility. Never return a fence with pending writes.
+void stream_batch(bool enabled);
+void finish_stream_output();
+void resolve_stream_range(uint32_t address,uint64_t size,bool cpuOverwrite=false);
 void flush();                    // drain: submit and wait (readbacks, tools)
 void flush_async();              // GX2Flush: submit without waiting
 void wait_idle();

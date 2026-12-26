@@ -721,6 +721,11 @@ void transition_image(Surface *s, VkImageLayout layout,
 static void cleanup_submission(Renderer::Submission& slot) {
   // The submit fence has completed; slices can now be overwritten safely.
   for (auto& block : slot.uploadBlocks) block.used = 0;
+  for (auto b : slot.streamReturns) {
+    if (R.idleStreams.size() < R.submissions.size() && b.size <= (16u << 20)) R.idleStreams.push_back(b);
+    else slot.garbageBuffers.push_back(b);
+  }
+  slot.streamReturns.clear();
   for (auto b : slot.garbageBuffers) {
     if (b.mapped)
       vkUnmapMemory(R.device, b.memory);
@@ -1508,9 +1513,12 @@ void swap() {
           (unsigned long long)ss.diskHits,(unsigned long long)ss.spirvReuseHits,(unsigned long long)ss.spirvCompiles,ss.spirvCompileNs/1e6,
           ss.decompileNs/1e6,(unsigned long long)ss.diskLoads,ss.diskLoadNs/1e6,
           (unsigned long long)ss.diskSaves,ss.diskSaveNs/1e6,ss.diskSavedBytes/double(1<<20),ss.diskSnapshotNs/1e6);
-      if (R.streamWaits)
-        LOG("[vulkan stream-out] %llu submissions, %.2f MiB, %.2f ms total synchronous flush",
-            (unsigned long long)R.streamWaits, R.streamBytes/1048576.0, R.streamWaitNs/1e6);
+      if (R.streamSubmissions)
+        LOG("[vulkan stream-out] %llu submissions %.2f MiB, %llu direct vertex binds %.2f MiB, "
+            "%llu writeback batches, %llu fence waits %.2f ms",
+            (unsigned long long)R.streamSubmissions, R.streamBytes/1048576.0,
+            (unsigned long long)R.streamDirect, R.streamDirectBytes/1048576.0,
+            (unsigned long long)R.streamResolves, (unsigned long long)R.streamWaits, R.streamWaitNs/1e6);
       LOG("[vulkan pipelines] creates %llu total %.1f ms",
           (unsigned long long)R.pipelineCreates,R.pipelineCreateNs/1e6);
       {
@@ -2194,6 +2202,8 @@ void init() {
 #endif
 void save_renderer_caches() {
   // Called during orderly shutdown under the renderer execution lock.
+  finish_stream_output();
+  flush();  // collect buffers held by the final vertex consumers before releasing the pool
   reset_feedback_images();
   wait_idle();
   destroy_gpu_timestamp_queries();

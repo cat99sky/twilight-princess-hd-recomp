@@ -71,11 +71,11 @@ struct Image {
  }
  ~Image(){destroy_surface_image(&s);}
 };
-std::vector<uint8_t> read_image(Surface& s,VkImageAspectFlags aspect,uint32_t bytes,uint32_t mip=0,uint32_t layer=0) {
+std::vector<uint8_t> read_image(Surface& s,VkImageAspectFlags aspect,uint32_t bytes,uint32_t mip=0,uint32_t layer=0,uint32_t z=0) {
  uint32_t w=std::max(1u,s.extent.width>>mip),h=std::max(1u,s.extent.height>>mip);
  Buffer b=create_readback_buffer(size_t(w)*h*bytes);
  transition_image(&s,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
- VkBufferImageCopy copy{};copy.imageSubresource={aspect,mip,layer,1};copy.imageExtent={w,h,1};
+ VkBufferImageCopy copy{};copy.imageSubresource={aspect,mip,layer,1};copy.imageOffset.z=int32_t(z);copy.imageExtent={w,h,1};
  auto cmd=command_buffer();vkCmdCopyImageToBuffer(cmd,s.image,s.layout,b.buffer,1,&copy);
  VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;barrier.buffer=b.buffer;barrier.size=VK_WHOLE_SIZE;
  vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&barrier,0,nullptr);
@@ -246,6 +246,149 @@ void asynchronous_submission_check() {
  defer_buffer(out);flush();
  fprintf(stderr,"[renderer smoke] ten async submissions, immutable snapshots, slot wrap and deferred retirement passed\n");
 }
+// Compare a GPU clear plus a partial flush with a full guest decode through
+// the original Latte address library. No expected offsets from the merge code.
+void tiled_overlay_check() {
+ for(uint32_t mode:{2u,4u,3u,13u}) {
+    const bool volume=mode==3 || mode==13;
+    SurfaceDesc d{};
+    constexpr unsigned capacity=256*1024;
+    d.addr=mem::host_alloc(capacity,4096);
+    d.width=d.pitch=64;d.height=64;d.slices=volume?4:2;d.dim=volume?2:5;
+    d.tileMode=mode;d.swizzle=mode>=4?0x300:0;
+    d.format=volume?0x1a:0x11;d.isDepth=!volume;
+    auto* dst=find_or_create_surface(d,true);
+    const float white[4]={1,1,1,1};
+    if(volume)clear_image(*dst,white);
+    else {
+        transition_image(dst,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkClearDepthStencilValue initial{1.0f,255};
+        VkImageSubresourceRange range{dst->aspect,0,1,0,d.slices};
+        vkCmdClearDepthStencilImage(command_buffer(),dst->image,dst->layout,&initial,1,&range);
+        mark_gpu_written(dst);
+    }
+    memset(mem::ptr(d.addr),0xff,capacity);
+    // A non-aligned interval straddling a tile boundary.
+    for(unsigned i=0;i<537;++i)mem::ptr(d.addr)[16377+i]=uint8_t(i*29);
+    invalidate(0x42,d.addr+16377,537);
+    const auto data=d.addr;
+    d.addr=mem::host_alloc(capacity,4096);
+    memcpy(mem::ptr(d.addr),mem::ptr(data),capacity);
+    auto* ref=find_or_create_surface(d,false);
+    upload_surface(ref);
+    for(unsigned z=0;z<d.slices;++z) {
+        if(volume) {
+            require(read_image(*ref,VK_IMAGE_ASPECT_COLOR_BIT,4,0,0,z)==
+                    read_image(*dst,VK_IMAGE_ASPECT_COLOR_BIT,4,0,0,z),"tiled volume differs from full decode");
+        } else {
+            for(auto aspect:{VK_IMAGE_ASPECT_DEPTH_BIT,VK_IMAGE_ASPECT_STENCIL_BIT}) {
+                const auto bytes=aspect==VK_IMAGE_ASPECT_STENCIL_BIT?1:4;
+                require(read_image(*ref,aspect,bytes,0,z)==read_image(*dst,aspect,bytes,0,z),
+                        "tiled depth/stencil differs from full decode");
+            }
+        }
+    }
+ }
+ fprintf(stderr,"[renderer smoke] micro/macro tiled depth and thick volumes match full decode\n");
+}
+void cpu_overlay_check() {
+ // A two-layer target. Exercise byte writes, full depth-only and stencil-only
+ // updates at 1x and 2x. The other layer and every other texel must survive.
+ for(unsigned scale:{1u,2u})for(uint32_t format:{0x05u,0x0eu,0x11u,0x1cu}) {
+    set_res_scale(scale);latch_res_scale();
+    SurfaceDesc d{};
+    d.addr=mem::host_alloc(65536,4096);d.dim=5;d.width=d.pitch=64;d.height=36;
+    d.format=format;d.isDepth=true;d.slices=2;
+    auto* s=find_or_create_surface(d,true);
+    require(s->extent.width==scale*d.width,"depth overlay scale");
+    transition_image(s,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+    VkClearDepthStencilValue init{1.0f,0x51};
+    VkImageSubresourceRange range{s->aspect,0,1,0,2};
+    vkCmdClearDepthStencilImage(command_buffer(),s->image,s->layout,&init,1,&range);
+    mark_gpu_written(s);
+    const auto b=s->fmt.bytesPerBlock;
+    const auto base=d.addr+(d.width*d.height+7)*b;
+    memset(mem::ptr(d.addr),0,65536);
+    if(s->fmt.stencil) {
+        const auto stencil=base+(format==0x11?3:4);
+        *mem::ptr(stencil)=0x67;
+        invalidate(0x42,stencil,1);
+        float previous=0;
+        auto values=read_image(*s,VK_IMAGE_ASPECT_DEPTH_BIT,4,0,1);
+        memcpy(&previous,&values[7*scale*4],4);
+        require(previous==1,"stencil write replaced GPU depth");
+    }
+    // D16 and D24 lose their low byte only. D32 goes from 1.0 to 0.5.
+    const auto byte=base+((format==0x0e||format==0x1c)?2:0);
+    invalidate(0x42,byte,1);
+    const auto full=base+b;
+    invalidate(0x42,full,format==0x05?2:format==0x11?3:4);
+    for(unsigned layer=0;layer<2;++layer) {
+        auto values=read_image(*s,VK_IMAGE_ASPECT_DEPTH_BIT,format==5?2:4,0,layer);
+        std::vector<uint8_t> stencil;
+        if(s->fmt.stencil)stencil=read_image(*s,VK_IMAGE_ASPECT_STENCIL_BIT,1,0,layer);
+        for(uint32_t y=0;y<s->extent.height;++y)for(uint32_t x=0;x<s->extent.width;++x) {
+            bool changed=layer && y<scale && x/scale==7;
+            bool cleared=layer && y<scale && x/scale==8;
+            const auto i=y*s->extent.width+x;
+            if(format==5) {
+                uint16_t depth;memcpy(&depth,&values[2*i],2);
+                require(depth==(cleared?0:changed?0xff00:0xffff),"D16 partial update corrupted guest depth");
+            } else {
+                float depth;memcpy(&depth,&values[4*i],4);
+                float modified=format==0x11?float(0xffff00)/16777215.0f:0.5f;
+                require(depth==(cleared?0.0f:changed?modified:1.0f),"depth aspect or layer overwritten");
+            }
+            if(s->fmt.stencil)require(stencil[i]==(changed?0x67:0x51),"stencil aspect or layer overwritten");
+        }
+    }
+ }
+ set_res_scale(1);latch_res_scale();
+ fprintf(stderr,"[renderer smoke] D16/D32/D24S8/D32S8 byte, aspect, scale and layer isolation passed\n");
+ SurfaceDesc d{};
+ d.addr=mem::host_alloc(65536,4096);d.width=d.pitch=d.height=8;d.slices=4;d.dim=2;d.format=0x1a;
+ auto* s=find_or_create_surface(d,true);
+ const float green[4]={0,1,0,1};
+ clear_image(*s,green);
+ memset(mem::ptr(d.addr),73,65536);
+ // Span crosses the end of slice 1 and includes one channel of slice 2.
+ invalidate(0x42,d.addr+508,5);
+ for(unsigned z=0;z<4;++z) {
+    auto bytes=read_image(*s,VK_IMAGE_ASPECT_COLOR_BIT,4,0,0,z);
+    for(unsigned i=0;i<bytes.size();++i) {
+        const unsigned off=z*256+i;
+        require(bytes[i]==(off>=508 && off<513?73:(i%2?255:0)),"volume partial update damaged another slice");
+    }
+ }
+ d.addr=mem::host_alloc(65536,4096);
+ d.pitch=64;
+ auto* pitched=find_or_create_surface(d,true);
+ clear_image(*pitched,green);
+ const uint32_t last=d.addr+((3*d.height+7)*d.pitch+7)*4;
+ memset(mem::ptr(last),19,4);
+ invalidate(0x42,last,4);
+ auto pixels=read_image(*pitched,VK_IMAGE_ASPECT_COLOR_BIT,4,0,0,3);
+ require(pixels[252]==19 && pixels[251]==255,"last padded volume slice not invalidated");
+ // A partial write to a packed volume must round-trip the other byte
+ // through the matching guest converter, even when its host format is RGBA8.
+ for(unsigned fmt:{0x08u,0x0au,0x0bu,0x0cu}) {
+    d.addr=mem::host_alloc(65536,4096);d.pitch=8;d.format=fmt;
+    auto* packed=find_or_create_surface(d,true);
+    const float white[4]={1,1,1,1};
+    clear_image(*packed,white);
+    const auto pos=d.addr+2*8*8*2+4;
+    memset(mem::ptr(d.addr),0,65536);
+    *mem::ptr(pos)=0x47;
+    invalidate(0x42,pos,1);
+    const uint8_t guest[]={0x47,0xff};
+    uint8_t expected[4]{};
+    convert_row(packed->fmt.convert,guest,expected,1);
+    auto actual=read_image(*packed,VK_IMAGE_ASPECT_COLOR_BIT,4,0,0,2);
+    require(!memcmp(&actual[8],expected,4) && actual[7]==255 && actual[12]==255,
+            "packed volume channel preservation");
+ }
+ fprintf(stderr,"[renderer smoke] cross-slice volume update and partial channel preservation passed\n");
+}
 // Scaled depth copies without blits (surfaces.cpp draw_depth_copy). Vulkan makes blits of depth/stencil
 // formats optional and Adreno drivers report none for some, so resizing a depth target (a resolution or
 // aspect-ratio change) threw there and aborted the game. The draws are forced here on any device and
@@ -398,7 +541,7 @@ void volume_target_check() {
  fprintf(stderr,"[renderer smoke] volume render target slice, clear isolation and 3D sampling passed\n");
 }
 // Exercise texture selection through the actual fragment shader, not just view handles.
-uint8_t triangle(Surface& s,Surface* tex=nullptr,const uint32_t* words=nullptr) {
+uint8_t triangle(Surface& s,Surface* tex=nullptr,const uint32_t* words=nullptr,const UploadSlice* input=nullptr) {
  struct Resources {
   VkShaderModule vs=VK_NULL_HANDLE,ps=VK_NULL_HANDLE;VkPipelineLayout layout=VK_NULL_HANDLE;VkPipeline pipeline=VK_NULL_HANDLE;
   VkDescriptorSetLayout dsl{}; VkSampler sampler{};
@@ -408,7 +551,8 @@ uint8_t triangle(Surface& s,Surface* tex=nullptr,const uint32_t* words=nullptr) 
   std::string error;auto words=vk::compile_glsl(glsl,vertex,&error);if(words.empty())throw std::runtime_error("smoke GLSL compilation: "+error);
   VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=words.size()*4;ci.pCode=words.data();vk_check(vkCreateShaderModule(R.device,&ci,nullptr,&result),"smoke shader module");
  };
- module("#version 450\nvoid main(){vec2 p[3]=vec2[3](vec2(-0.8,-0.8),vec2(0.8,-0.8),vec2(0,0.8));gl_Position=vec4(p[gl_VertexIndex],0,1);}",true,objects.vs);
+ module(input?"#version 450\nlayout(location=0) in vec2 p;void main(){gl_Position=vec4(p,0,1);}":
+        "#version 450\nvoid main(){vec2 p[3]=vec2[3](vec2(-0.8,-0.8),vec2(0.8,-0.8),vec2(0,0.8));gl_Position=vec4(p[gl_VertexIndex],0,1);}",true,objects.vs);
  module(tex ? "#version 450\nlayout(set=0,binding=0) uniform sampler2DArray tex;layout(location=0) out vec4 color;void main(){color=texelFetch(tex,ivec3(0),0);}" : "#version 450\nlayout(location=0) out vec4 color;void main(){color=vec4(1,0,0,1);}",false,objects.ps);
  VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
  VkDescriptorSet set{};
@@ -432,6 +576,12 @@ vk_check(vkCreateSampler(R.device,&si,nullptr,&objects.sampler),"sampler");
  for(auto& stage:stages){stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;stage.pName="main";}
  stages[0].stage=VK_SHADER_STAGE_VERTEX_BIT;stages[0].module=objects.vs;stages[1].stage=VK_SHADER_STAGE_FRAGMENT_BIT;stages[1].module=objects.ps;
  VkPipelineVertexInputStateCreateInfo vertex{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+ VkVertexInputBindingDescription binding{0,24,VK_VERTEX_INPUT_RATE_VERTEX};
+ VkVertexInputAttributeDescription position{0,0,VK_FORMAT_R32G32_SFLOAT,0};
+ if(input) {
+    vertex.vertexBindingDescriptionCount=vertex.vertexAttributeDescriptionCount=1;
+    vertex.pVertexBindingDescriptions=&binding;vertex.pVertexAttributeDescriptions=&position;
+ }
  VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};assembly.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
  VkViewport viewport{0,0,float(s.extent.width),float(s.extent.height),0,1};VkRect2D scissor{{0,0},{s.extent.width,s.extent.height}};
  VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};vp.viewportCount=vp.scissorCount=1;vp.pViewports=&viewport;vp.pScissors=&scissor;
@@ -449,7 +599,10 @@ vk_check(vkCreateSampler(R.device,&si,nullptr,&objects.sampler),"sampler");
  VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};ri.renderArea=scissor;ri.layerCount=1;ri.colorAttachmentCount=1;ri.pColorAttachments=&target;
  auto cmd=command_buffer();vkCmdBeginRendering(cmd,&ri);R.rendering=true;vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,objects.pipeline);
  if(tex)vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,objects.layout,0,1,&set,0,nullptr);
- vkCmdDraw(cmd,3,1,0,0);end_encoder();mark_gpu_written(&s);flush();
+ if(input)vkCmdBindVertexBuffers(cmd,0,1,&input->buffer,&input->offset);
+ vkCmdDraw(cmd,3,1,0,0);end_encoder();mark_gpu_written(&s);
+ if(input)finish_stream_output();
+ flush();
  auto pixels=read_image(s,VK_IMAGE_ASPECT_COLOR_BIT,4);
  size_t center=(size_t(s.extent.height/2)*s.extent.width+s.extent.width/2)*4;
  if(tex)return pixels[center];
@@ -459,6 +612,144 @@ vk_check(vkCreateSampler(R.device,&si,nullptr,&objects.sampler),"sampler");
  require(red>size_t(s.extent.width)*s.extent.height/5&&red<size_t(s.extent.width)*s.extent.height/2,"triangle rasterized area differs");
  fprintf(stderr,"[renderer smoke] generated GLSL triangle/readback passed (%zu red pixels)\n",red);
  return pixels[center];
+}
+// Same 24-byte stride and 62,424-byte prefix seen on the world map.
+// Emit vertices in an SSBO, then draw from that buffer before guest writeback.
+void stream_forward_check(Surface& target) {
+ if(!R.enabledFeatures.vertexPipelineStoresAndAtomics) {
+    fprintf(stderr,"[renderer smoke] stream-out skipped: vertex stores unsupported\n");
+    return;
+ }
+ constexpr uint32_t bytes=62424;
+ const auto address=mem::host_alloc(4*65536,4096);
+ struct Objects {
+    VkShaderModule module{};VkDescriptorSetLayout set{};VkPipelineLayout layout{};VkPipeline pipeline{};
+    ~Objects() {
+        flush();
+        if(pipeline)vkDestroyPipeline(R.device,pipeline,nullptr);
+        if(layout)vkDestroyPipelineLayout(R.device,layout,nullptr);
+        if(set)vkDestroyDescriptorSetLayout(R.device,set,nullptr);
+        if(module)vkDestroyShaderModule(R.device,module,nullptr);
+    }
+ } o;
+ const char* shader=R"(#version 450
+ layout(set=0,binding=0,std430) buffer Output { float values[]; };
+ void main() {
+     int i=gl_VertexIndex;
+     vec2 p[3]=vec2[3](vec2(-0.8,-0.8),vec2(0.8,-0.8),vec2(0,0.8));
+     values[i*6]=p[i].x;
+     values[i*6+1]=p[i].y;
+     if(i==0) values[15605]=17.0;
+     gl_Position=vec4(p[i],0,1);
+ })";
+ std::string error;
+ auto words=vk::compile_glsl(shader,true,&error);
+ require(!words.empty(),"stream producer shader compilation failed");
+ VkShaderModuleCreateInfo mc{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+ mc.codeSize=words.size()*4;mc.pCode=words.data();
+ vk_check(vkCreateShaderModule(R.device,&mc,nullptr,&o.module),"stream smoke module");
+ VkDescriptorSetLayoutBinding binding{0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr};
+ VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+ sl.bindingCount=1;sl.pBindings=&binding;
+ vk_check(vkCreateDescriptorSetLayout(R.device,&sl,nullptr,&o.set),"stream smoke descriptor layout");
+ VkPipelineLayoutCreateInfo lc{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+ lc.setLayoutCount=1;lc.pSetLayouts=&o.set;
+ vk_check(vkCreatePipelineLayout(R.device,&lc,nullptr,&o.layout),"stream smoke pipeline layout");
+ VkPipelineShaderStageCreateInfo vs{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+ vs.stage=VK_SHADER_STAGE_VERTEX_BIT;vs.module=o.module;vs.pName="main";
+ VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+ VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+ ia.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+ VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+ rs.rasterizerDiscardEnable=VK_TRUE;rs.lineWidth=1;
+ VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+ VkGraphicsPipelineCreateInfo pc{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+ pc.pNext=&rendering;pc.stageCount=1;pc.pStages=&vs;pc.pVertexInputState=&vi;
+ pc.pInputAssemblyState=&ia;pc.pRasterizationState=&rs;pc.layout=o.layout;
+ vk_check(vkCreateGraphicsPipelines(R.device,R.pipelineCache,1,&pc,nullptr,&o.pipeline),"stream smoke pipeline");
+ auto emit=[&](uint32_t dst) {
+    memset(mem::ptr(dst),0,bytes);
+    auto storage=stream_scratch(bytes);
+    memset(storage.mapped,0,bytes);
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool=R.descriptorPool;ai.descriptorSetCount=1;ai.pSetLayouts=&o.set;
+    VkDescriptorSet set{};
+    vk_check(vkAllocateDescriptorSets(R.device,&ai,&set),"stream smoke descriptor");
+    VkDescriptorBufferInfo bi{storage.buffer,0,bytes};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet=set;write.descriptorCount=1;write.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;write.pBufferInfo=&bi;
+    vkUpdateDescriptorSets(R.device,1,&write,0,nullptr);
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};ri.renderArea.extent={1,1};ri.layerCount=1;
+    auto cmd=command_buffer();
+    vkCmdBeginRendering(cmd,&ri);
+    vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,o.pipeline);
+    vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,o.layout,0,1,&set,0,nullptr);
+    vkCmdDraw(cmd,3,1,0,0);
+    vkCmdEndRendering(cmd);
+    smoke_stream_submit(storage,dst);
+ };
+ auto tail=[&](uint32_t dst) {
+    float value;
+    memcpy(&value,mem::ptr(dst)+bytes-4,4);
+    return value;
+ };
+ const bool async=async_stream_enabled();
+ const auto start=R.streamResolves,direct=R.streamDirect,waits=R.streamWaits,submits=R.streamSubmissions;
+ stream_batch(true);
+ for(int i=0;i<6;++i) {
+    emit(address);
+    UploadSlice input;
+    const auto before=R.streamResolves;
+    require(stream_vertex(address,bytes,input)==async,"stream prefix forwarding mode");
+    if(async) {
+        require(tail(address)==0 && R.streamResolves==before,"GPU vertex read forced CPU synchronization");
+        UploadSlice sub;
+        require(stream_vertex(address+24,bytes-24,sub) && sub.offset==24,"stream aligned subrange");
+    } else {
+        input=allocate_upload(bytes,4);
+        memcpy(input.mapped,mem::ptr(address),bytes);
+    }
+    triangle(target,nullptr,nullptr,&input);
+    require(tail(address)==17.0f,"stream guest writeback missing");
+ }
+ emit(address);
+ UploadSlice partial;
+ require(!stream_vertex(address+4,bytes,partial) && tail(address)==17.0f,"partial overlap used stale bytes");
+ emit(address);
+ resolve_stream_range(address+bytes,1);
+ if(async)require(!tail(address),"adjacent range forced a stream wait");
+ resolve_stream_range(address+bytes-1,1);
+ require(tail(address)==17.0f,"CPU read before producer completed");
+ for(int i=0;i<4;++i) {
+    auto previous=R.streamResolves;
+    for(int n=0;n<3;++n)emit(address+n*65536);
+    require(R.streamResolves-previous==(async?1:3),"independent exports failed to batch");
+    for(int n=0;n<3;++n)require(tail(address+n*65536)==17.0f,"stream ring reuse lost an export");
+ }
+ emit(address);
+ mem::ptr(address)[5]=0x5a;
+ const uint32_t cpuFlush[]={uint32_t(gx2::OP_INVALIDATE)|(3u<<8),0x41,address+5,1};
+ gx2::execute(cpuFlush,4);
+ float x;
+ memcpy(&x,mem::ptr(address),4);
+ require(x==-0.8f && mem::ptr(address)[5]==0x5a && tail(address)==17.0f,
+         "late stream publication overwrote an explicit CPU flush");
+ for(unsigned hard:{0u,1u}) {
+    emit(address);
+    const uint32_t packet[]={uint32_t(gx2::OP_DRAW_DONE)|(1u<<8),hard};
+    gx2::execute(packet,2);
+    require(tail(address)==17.0f && !stream_output_pending(),"DrawDone or save drain missed stream exports");
+ }
+ emit(address);
+ stream_batch(false);
+ require(tail(address)==17.0f && !stream_output_pending(),"worker batch left guest writes pending");
+ emit(address);
+ require(tail(address)==17.0f && !stream_output_pending(),"inline stream output did not synchronize");
+ require(R.streamSubmissions-submits==25 && R.streamResolves-start==(async?17:25) &&
+         R.streamDirect-direct==(async?12:0),"stream submission or forwarding counts changed");
+ fprintf(stderr,"[renderer smoke] stream exports=25 direct=%llu batches=%llu fence_waits=%llu, pixels and guest bytes passed\n",
+         (unsigned long long)(R.streamDirect-direct),(unsigned long long)(R.streamResolves-start),
+         (unsigned long long)(R.streamWaits-waits));
 }
 void vertex_window_check(Surface& s) {
  struct Resources {
@@ -863,9 +1154,11 @@ int renderer_smoke_test() {
    depths=read_image(depth.s,VK_IMAGE_ASPECT_DEPTH_BIT,4);stencils=read_image(depth.s,VK_IMAGE_ASPECT_STENCIL_BIT,1);
    for(size_t i=0;i<stencils.size();++i){float value;memcpy(&value,depths.data()+i*4,4);require(value==0.25f&&stencils[i]==0xa5,"depth/stencil clear differs");}
    fprintf(stderr,"[renderer smoke] depth/stencil upload and clear passed\n");
+   tiled_overlay_check();
+   cpu_overlay_check();
    depth_copy_check();
    volume_target_check();
-   Image rendered(64,64,0x1a);dynamic_uniform_check(rendered.s);vertex_window_check(rendered.s);triangle(rendered.s);
+   Image rendered(64,64,0x1a);stream_forward_check(rendered.s);dynamic_uniform_check(rendered.s);vertex_window_check(rendered.s);triangle(rendered.s);
    if(R.tv.scan)destroy_surface_image(R.tv.scan.get());R.tv.scan=std::make_unique<Surface>();auto& scan=*R.tv.scan;scan.width=64;scan.height=64;scan.format=0x1a;scan.fmt=format_info(scan.format,false);create_surface_image(&scan,false);resample(&rendered.s,&scan,1);mark_gpu_written(&scan);
    auto capturePath=std::filesystem::temp_directory_path()/("wwhd-vulkan-smoke-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".png");
    request_tv_dump(capturePath.string(),0);swap();

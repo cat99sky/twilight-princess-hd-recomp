@@ -15,7 +15,8 @@ export WWHD_VK_VALIDATION=1
 export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
 ./wwhd --renderer-smoke
 WWHD_VK_INVALIDATE_VERIFY=1 WWHD_VK_PROGRAM_HASH_VERIFY=1 WWHD_VK_SAMPLER_MEMO=1   WWHD_VK_TEXTURE_BUDGET=1 WWHD_VK_ATTACHMENT_VIEW_USAGE=1 ./wwhd --renderer-smoke
-WWHD_VK_INVALIDATE_INDEX=0 WWHD_VK_PROGRAM_HASH_WATCH=0 WWHD_VK_TEXTURE_STAGING=buffer   WWHD_VK_ATTACHMENT_VIEW_USAGE=0 ./wwhd --renderer-smoke
+WWHD_VK_INVALIDATE_INDEX=0 WWHD_VK_PROGRAM_HASH_WATCH=0 WWHD_VK_TEXTURE_STAGING=buffer WWHD_VK_STREAM_ASYNC=0 WWHD_VK_ATTACHMENT_VIEW_USAGE=0 ./wwhd --renderer-smoke
+WWHD_NO_RENDER_THREAD=1 WWHD_VK_LAZY_DRAW_DONE=0 ./wwhd --renderer-smoke
 WWHD_SMOKE_SWAPS=1 timeout 30 ./wwhd --renderer-smoke
 ```
 
@@ -24,10 +25,19 @@ Install Khronos validation layers for these commands. The isolated swap check ne
 ## Changes and controls
 
 - Guest views carry inclusive mip and array ranges. Four GPU samples must read red values 10, 50, 110 and 150. Checks also cover relocated mip storage, 2D to 1D reuse, sampler LOD, attachment usage and fallback sampling.
-- A texture-only invalidation preserves a GPU producer. CPU plus texture invalidation (0x42) can replace a single-level render target. Partial merges currently cover matching raw 2D colour layouts, including linear/sRGB aliases and sub-texel writes. Partial depth, converted and volume updates keep the GPU copy. The smoke test checks neighbours, whole-image replacement and a 3x target.
+- Texture-only invalidation preserves a GPU producer. Combined CPU and texture invalidation (0x42) applies the announced bytes to an uncompressed, single-level render target. The merge uses the same LatteAddrLib addressing and format converters as the full upload. Depth and stencil have separate transfer regions. A 3D image uses Z offsets within layer zero. Only a split texel needs a readback of its native footprint.
+- The tests compare D16, D32F, packed D24/S8 and D32F/S8 array updates at 1x and 2x, linear/sRGB aliases, cross-slice volume writes, padded strides and packed colours. Micro-tiled and macro-tiled depth and thick volumes are compared against full guest decodes.
 - The interval index batches new images, checks their exact guest ranges and resets on snapshot restore. WWHD_VK_INVALIDATE_INDEX=0 selects the full walk. WWHD_VK_PROGRAM_HASH_WATCH=0 hashes programs on the first lookup each frame. Verification switches add expensive reference checks.
 - Texture copies use up to 16 MiB of the active submission's upload arena by default. WWHD_VK_TEXTURE_STAGING_MB changes this threshold. Larger transfers use dedicated buffers. WWHD_VK_TEXTURE_STAGING=buffer forces that path.
 - WWHD_VK_TEXTURE_BUDGET=1 enables an optional sweep every 30 frames using one quarter of the largest local heap, or WWHD_VK_TEXTURE_BUDGET_MB if set. This is a soft target for reconstructible guest textures only. Recently used images are pinned for three frames. GPU-owned images are excluded. Allocation retirement follows submission fences.
-- WWHD_VK_STATS=1 reports stream-out synchronous flush time in addition to shader and pipeline timings. Stream-out still synchronizes before CPU access. Scratch initialization skips redundant clears of copied regions.
+- WWHD_VK_STATS=1 reports exports, direct vertex ranges, writeback batches and actual fence waits. WWHD_VK_STREAM_ASYNC=0 restores immediate guest visibility. Inline rendering also publishes each export immediately.
+
+## Stream output lifetime
+
+The [Cemu range forwarding design](https://github.com/cemu-project/Cemu/blob/c9f3f1b43562e819a393f1cc92ce877484aeb368/src/Cafe/HW/Latte/Core/LatteStreamoutGPU.cpp#L138) is adapted to coherent Vulkan storage buffers. The renderer advances GX2 offsets at issue, submits the export with shader-to-vertex and shader-to-host dependencies and tracks up to three producers on the single graphics queue. An aligned, fully covered vertex range binds the same buffer. Its storage stays live until the consuming submission retires. At most four idle buffers of up to 16 MiB each are retained.
+
+Partial or ambiguous ranges, overlapping CPU consumers, DrawDone, snapshot drains, swap, fences and worker batch completion publish pending results in order. The newest producer fence covers the earlier ones. An explicit CPU overwrite preserves the announced subrange. Guest code must still synchronize before reading GPU results. Unsupported vertex stores and indexed stream-out retain their previous behavior.
+
+The smoke test uses a real vertex shader with storage writes and a 62,424-byte output at 24-byte stride. On a device supporting vertex stores, 25 synthetic exports produce 17 writeback batches and 12 direct range lookups (six actual draws and six subrange probes) in async mode, or 25 batches and no direct lookups in synchronous mode. Both paths check rendered pixels and guest bytes. The actual wait count depends on scheduling. These tests do not measure title frame rate.
 
 For hardware acceptance compare cold and warm map, 1-1 knitting and 1-4 door sequences at 1x, 2x and 3x. Record the runtime revision, device and driver, P95/P99 frame times, frames over 33.3 ms, memory peaks and actual presentations. Repeat separately for the optional co-op build.

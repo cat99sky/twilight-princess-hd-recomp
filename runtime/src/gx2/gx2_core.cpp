@@ -328,7 +328,15 @@ static void render_thread_main() {
         }
         {
             std::lock_guard<std::recursive_mutex> lk(g_exec_mutex);
-            render::with_autorelease_pool([] { execute(g_q_work.data(), (uint32)g_q_work.size()); });
+            render::with_autorelease_pool([] {
+#ifdef WWHD_HAS_VULKAN
+                if (render::vulkan()) gfxvk::stream_batch(true);
+#endif
+                execute(g_q_work.data(), (uint32)g_q_work.size());
+#ifdef WWHD_HAS_VULKAN
+                if (render::vulkan()) gfxvk::stream_batch(false);
+#endif
+            });
         }
         g_q_work.clear();
     }
@@ -509,6 +517,12 @@ static void stream_out_context(const uint32* words) {
     const auto wordAddress = [](uint32 addr, uint32 high) {
         return !high && addr >= 0x10000 && !(addr & 3);
     };
+#ifdef WWHD_HAS_VULKAN
+    if (render::vulkan()) {
+        if (control & 1) gfxvk::resolve_stream_range(words[1], 4);
+        if (((control >> 1) & 3) == 2) gfxvk::resolve_stream_range(words[3], 4);
+    }
+#endif
     if ((control & 1) && wordAddress(words[1], words[2])) st32(words[1], cursor);
     switch ((control >> 1) & 3) {
     case 0: cursor = words[3]; break;
@@ -533,6 +547,9 @@ static void execute_list(uint32 list, uint32 bytes) {
         LOG("[gx2] invalid display list range %08X + %u", list, bytes);
         return;
     }
+#ifdef WWHD_HAS_VULKAN
+    if (render::vulkan()) gfxvk::resolve_stream_range(list, bytes);
+#endif
     const uint32* words = (const uint32*)mem::ptr(list);
     const uint32 count = bytes / 4;
     for (uint32 i = 0; i < count;) {
@@ -547,6 +564,10 @@ static void execute_list(uint32 list, uint32 bytes) {
                 return;
             }
             execute_one(op, payload, n, {list, i * 4, native});
+#ifdef WWHD_HAS_VULKAN
+            if (render::vulkan() && (op == OP_DRAW || op == OP_CALL))
+                gfxvk::resolve_stream_range(list, bytes);
+#endif
             i += 1 + n;
             continue;
         }
@@ -667,6 +688,22 @@ static void execute_one(Op op, const uint32* p, uint32 n, ListWord word) {
 }
 
 static void execute_op(Op op, const uint32* p, uint32 n, ListWord word) {
+#ifdef WWHD_HAS_VULKAN
+    // Draws check individual guest reads. CPU-visible commands (including
+    // DrawDone, save-state drains and render_sync fences) publish all exports.
+    if (render::vulkan()) {
+        switch (op) {
+        case OP_SET_REGS: case OP_SET_CONTEXT: case OP_SETUP_CONTEXT:
+        case OP_NOP: case OP_STREAM_OUT_CONTEXT: case OP_STREAM_OUT_TRACE:
+        case OP_DRAW: case OP_DRAW_INDEXED: case OP_CALL:
+            break;
+        case OP_INVALIDATE:
+            gfxvk::resolve_stream_range(p[1], p[2], (p[0] & 0x40) && p[2] < 0x10000000);
+            break;
+        default: gfxvk::finish_stream_output(); break;
+        }
+    }
+#endif
     switch (op) {
     case OP_NOP: break;
     case OP_STREAM_OUT_CONTEXT: stream_out_context(p); break;

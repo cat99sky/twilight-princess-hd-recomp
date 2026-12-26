@@ -404,7 +404,7 @@ UploadSlice allocate_upload(VkDeviceSize size, VkDeviceSize alignment) {
   }
   auto buffer = create_buffer(std::max<VkDeviceSize>(32ull<<20,size),
       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
   note_upload_block(buffer);
   R.uploadBlocks.push_back({buffer,0});
@@ -1519,6 +1519,9 @@ void swap() {
             (unsigned long long)R.streamSubmissions, R.streamBytes/1048576.0,
             (unsigned long long)R.streamDirect, R.streamDirectBytes/1048576.0,
             (unsigned long long)R.streamResolves, (unsigned long long)R.streamWaits, R.streamWaitNs/1e6);
+      if (R.indexedExports)
+        LOG("[vulkan stream-out] %llu indexed draws, %llu GPU-gathered bindings",
+            (unsigned long long)R.indexedExports, (unsigned long long)R.indexedGpuGathers);
       LOG("[vulkan pipelines] creates %llu total %.1f ms",
           (unsigned long long)R.pipelineCreates,R.pipelineCreateNs/1e6);
       {

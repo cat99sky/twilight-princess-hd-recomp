@@ -3949,7 +3949,7 @@ void LatteDecompiler_emitGLSLShader(LatteDecompilerShaderContext* shaderContext,
 			cemu_assert_debug((shaderContext->output->streamoutBufferStride[i]&3) == 0);
 
 			if (shader->shaderType == LatteConst::ShaderType::Vertex) // vertex shader
-				src->addFmt("int sbBase{} = uf_streamoutBufferBase{}/4 + (gl_VertexID + uf_verticesPerInstance * gl_InstanceID)*{};" _CRLF, i, i, shaderContext->output->streamoutBufferStride[i] / 4);
+				src->addFmt("int sbBase{} = uf_streamoutBufferBase{}/4 + (gl_VertexID + abs(uf_verticesPerInstance) * gl_InstanceID)*{};" _CRLF, i, i, shaderContext->output->streamoutBufferStride[i] / 4);
 			else // geometry shader
 			{
 				uint32 gsOutPrimType = shaderContext->contextRegisters[mmVGT_GS_OUT_PRIM_TYPE];
@@ -3968,10 +3968,17 @@ void LatteDecompiler_emitGLSLShader(LatteDecompilerShaderContext* shaderContext,
 	{
 		if( (shaderContext->analyzer.gprUseMask[0/8]&(1<<(0%8))) != 0 )
 		{
+			// YWW Vulkan: indexed exports draw dense, ordered records. A negative
+			// count marks an SSBO prefix containing the original, biased vertex IDs.
+			// Only R0 sees those IDs; sbBase above must remain occurrence-based.
+			const bool streamIds = shaderContext->analyzer.useSSBOForStreamout && shaderContext->analyzer.hasStreamoutEnable;
+			if (streamIds)
+				src->add("int guestVertexID = uf_verticesPerInstance < 0 ? sb_buffer[gl_VertexID] : gl_VertexID;" _CRLF);
+			const char* vertexID = streamIds ? "guestVertexID" : "gl_VertexID";
 			if (shaderContext->typeTracker.defaultDataType == LATTE_DECOMPILER_DTYPE_SIGNED_INT)
-				src->addFmt("{} = ivec4(gl_VertexID, 0, 0, gl_InstanceID);" _CRLF, _getRegisterVarName(shaderContext, 0));
+				src->addFmt("{} = ivec4({}, 0, 0, gl_InstanceID);" _CRLF, _getRegisterVarName(shaderContext, 0), vertexID);
 			else if (shaderContext->typeTracker.defaultDataType == LATTE_DECOMPILER_DTYPE_FLOAT)
-				src->addFmt("{} = intBitsToFloat(ivec4(gl_VertexID, 0, 0, gl_InstanceID));" _CRLF, _getRegisterVarName(shaderContext, 0));
+				src->addFmt("{} = intBitsToFloat(ivec4({}, 0, 0, gl_InstanceID));" _CRLF, _getRegisterVarName(shaderContext, 0), vertexID);
 			else
 				cemu_assert_unimplemented();
 		}

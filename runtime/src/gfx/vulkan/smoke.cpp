@@ -5,6 +5,8 @@
 #include "write_watch.h"
 #include "shaders.h"
 #include "gx2/gx2.h"
+#include "gx2/gx2_regs.h"
+#include "Cafe/HW/Latte/ISA/LatteReg.h"
 #include "gx2/gx2_cmd.h"
 #include "gx2_texture_regs.h"
 #include "Cafe/HW/Latte/ISA/RegDefines.h"
@@ -613,6 +615,148 @@ vk_check(vkCreateSampler(R.device,&si,nullptr,&objects.sampler),"sampler");
  fprintf(stderr,"[renderer smoke] generated GLSL triangle/readback passed (%zu red pixels)\n",red);
  return pixels[center];
 }
+// Real GX2 command and Latte translation, including R0 (guest vertex and
+// instance IDs), vertex-rate R1 and instance-rate R2. Slot 0 leaves holes;
+// slot 1 runs out of space mid-instance.
+void indexed_stream_check() {
+ if(!R.enabledFeatures.vertexPipelineStoresAndAtomics)return;
+ if(const auto* e=getenv("WWHD_VK_STREAM_OUT");e && !strcmp(e,"0"))return;
+ auto* r=gx2::regs();
+ std::vector<uint32_t> saved(r,r+gx2::kNumRegs);
+ std::fill_n(r,gx2::kNumRegs,0);
+ const auto alloc=[] { return mem::host_alloc(4096,256); };
+ const auto fs=alloc(),vs=alloc(),vertices=alloc(),perInstance=alloc(),indices=alloc();
+ const auto out0=alloc(),out1=alloc();
+ const uint32_t fetch[]={0x57574653,2,0,0,0,4,0x105,0x00010203,0x10101,0,0x10105,0x00010203};
+ for(unsigned i=0;i<std::size(fetch);++i)st32(fs+4*i,fetch[i]);
+ // MEM_STREAM0_WRITE R0.xw, MEM_STREAM0_WRITE R1.x at word 4,
+ // MEM_STREAM1_WRITE R2.x with END_OF_PROGRAM.
+ const uint32_t program[]={0,(0x20u<<23)|0x9003u,
+                           (1u<<15)|4u,(0x20u<<23)|0x1000u,
+                           2u<<15,(0x21u<<23)|(1u<<21)|0x1000u};
+ memcpy(mem::ptr(vs),program,sizeof(program));
+ r[mmSQ_PGM_START_FS]=fs>>8;r[mmSQ_PGM_START_VS]=vs>>8;
+ r[mmSQ_PGM_START_VS+1]=sizeof(program)/8;
+ std::fill_n(r+mmSQ_VTX_SEMANTIC_0,32,0xffu);
+ r[mmSQ_VTX_SEMANTIC_0]=0;r[mmSQ_VTX_SEMANTIC_1]=1;
+ r[Latte::REGADDR::PA_CL_CLIP_CNTL]=1u<<22;
+ r[mmVGT_STRMOUT_EN]=1;r[mmVGT_STRMOUT_BUFFER_EN]=3;
+ const auto bind=[&](uint32_t slot,uint32_t addr,uint32_t stride,uint32_t n) {
+    auto* b=r+mmSQ_VTX_ATTRIBUTE_BLOCK_START+slot*7;
+    b[0]=addr;b[1]=stride*n-1;b[2]=stride<<11;
+ };
+ bind(0,vertices,8,16);bind(1,perInstance,4,2);
+ for(unsigned i=0;i<16;++i) {
+    uint32_t value=1200+i;
+    memcpy(mem::ptr(vertices)+i*8+4,&value,4);
+ }
+ const uint32_t inst[]={440,550};memcpy(mem::ptr(perInstance),inst,sizeof(inst));
+ r[mmVGT_STRMOUT_BUFFER_BASE_0]=out0>>8;r[mmVGT_STRMOUT_VTX_STRIDE_0]=6;
+ r[mmVGT_STRMOUT_BUFFER_SIZE_0]=512;
+ r[mmVGT_STRMOUT_BUFFER_BASE_1]=out1>>8;r[mmVGT_STRMOUT_VTX_STRIDE_1]=1;
+ r[mmVGT_STRMOUT_BUFFER_SIZE_1]=8;
+ const auto load=[](uint32_t p) {uint32_t value;memcpy(&value,mem::ptr(p),4);return value;};
+ const auto reset=[&] {
+    memset(mem::ptr(out0),0xa5,4096);memset(mem::ptr(out1),0xa5,4096);
+    r[mmVGT_STRMOUT_BUFFER_OFFSET_0]=8;r[mmVGT_STRMOUT_BUFFER_OFFSET_1]=4;
+ };
+ const auto check=[&](const std::vector<uint32_t>& expected) {
+    size_t count=expected.size()*2;
+    require(r[mmVGT_STRMOUT_BUFFER_OFFSET_0]==8+count*24,"stream vertex cursor");
+    require(r[mmVGT_STRMOUT_BUFFER_OFFSET_1]==4+std::min<size_t>(7,count)*4,"stream instance cursor");
+    finish_stream_output();
+    for(unsigned i=0;i<count;++i) {
+        const auto p=out0+8+i*24;
+        const auto id=expected[i%expected.size()],instance=uint32_t(i/expected.size());
+        require(load(p)==id && load(p+12)==instance,"guest vertex or instance ID changed");
+        require(load(p+16)==1200+id,"indexed vertex attribute fetch");
+        require(load(p+4)==0xa5a5a5a5 && load(p+20)==0xa5a5a5a5,"masked export changed padding");
+        if(i<7)require(load(out1+4+i*4)==inst[instance],"instance input was indexed");
+    }
+    require(load(out0+4)==0xa5a5a5a5 && load(out0+8+count*24)==0xa5a5a5a5 &&
+            load(out1+32)==0xa5a5a5a5,"stream export escaped its byte range");
+ };
+ stream_batch(true);
+ reset();
+ const uint32_t plain[]={gx2::OP_DRAW|(4u<<8),0xc0000001u,3,2,2};
+ gx2::execute(plain,std::size(plain));
+ check({2,3,4});
+ fprintf(stderr,"[renderer smoke] non-indexed Latte stream control passed\n");
+ for(uint32_t type:{0u,1u,4u,9u}) {
+    const auto run=[&](uint32_t prim,std::vector<uint32_t> input,int32_t base,bool restart,
+                       const std::vector<uint32_t>& expected) {
+        reset();
+        r[mmVGT_MULTI_PRIM_IB_RESET_EN]=restart;
+        r[Latte::REGADDR::VGT_MULTI_PRIM_IB_RESET_INDX]=13;
+        const uint32_t bytes=type==0||type==4?2:4;
+        for(unsigned i=0;i<input.size();++i) {
+            uint32_t word=input[i];
+            if(type==4)word=__builtin_bswap16(word);
+            if(type==9)word=__builtin_bswap32(word);
+            memcpy(mem::ptr(indices)+bytes*i,&word,bytes);
+        }
+        const uint32_t packet[]={gx2::OP_DRAW_INDEXED|(6u<<8),0xc0000000u|prim,
+            uint32_t(input.size()),type,indices,uint32_t(base),2};
+        gx2::execute(packet,std::size(packet));
+        check(expected);
+    };
+    run(1,{5,2,5,0,13},1,false,{6,3,6,1,14});
+    run(6,{7,4,7,13,6,3,8},-2,true,{5,2,5,4,1,6});
+    run(3,{13,13},0,true,{});
+    run(5,{4,0,3,4},0,false,{4,0,3,4});
+    run(0x13,{9,5,5,4},0,false,{9,5,5,4});
+    run(3,{13,13,2,4,13,13,7,5,13},0,true,{2,4,7,5});
+    run(4,{1,2,3},2,false,{3,4,5});
+    if(type==1||type==9)run(1,{65538,65536,65538},-65536,false,{2,0,2});
+    else run(1,{65535,65533,65535},-65533,false,{2,0,2});
+ }
+ // The second indexed draw consumes the previous draw's exported R1.x.
+ // Its data starts 16 bytes into each 24-byte output record, while the
+ // fetch program reads at offset four. Both output slots move to avoid aliasing.
+ reset();
+ r[mmVGT_MULTI_PRIM_IB_RESET_EN]=0;
+ gx2::execute(plain,std::size(plain));
+ const auto oldGathers=R.indexedGpuGathers,oldResolves=R.streamResolves;
+ const auto chained0=alloc(),chained1=alloc();
+ bind(0,out0+8+12,24,5);
+ r[mmVGT_STRMOUT_BUFFER_BASE_0]=chained0>>8;r[mmVGT_STRMOUT_BUFFER_OFFSET_0]=0;
+ r[mmVGT_STRMOUT_BUFFER_BASE_1]=chained1>>8;r[mmVGT_STRMOUT_BUFFER_OFFSET_1]=0;
+ // Force more than one batch of noncontiguous VkBufferCopy regions.
+ r[mmVGT_STRMOUT_BUFFER_SIZE_0]=1024;
+ std::array<uint16_t,131> order{};
+ for(unsigned i=0;i<order.size();++i)order[i]=(i%2)?0:2;
+ memcpy(mem::ptr(indices),order.data(),sizeof(order));
+ const uint32_t follow[]={gx2::OP_DRAW_INDEXED|(6u<<8),0xc0000001u,uint32_t(order.size()),0,indices,0,1};
+ gx2::execute(follow,std::size(follow));
+ if(async_stream_enabled())require(R.indexedGpuGathers==oldGathers+1 && R.streamResolves==oldResolves,
+                                    "indexed GPU consumer synchronized through the CPU");
+ finish_stream_output();
+ for(unsigned i=0;i<order.size();++i) {
+    auto p=chained0+i*24;
+    require(load(p)==order[i] && load(p+16)==1202u+order[i],"indexed stream chain lost vertex data");
+ }
+ // Invalid guest ranges and a negative effective vertex are rejected before
+ // submitting GPU work or changing either cursor.
+ const auto submitted=R.streamSubmissions;
+ const auto cursor0=r[mmVGT_STRMOUT_BUFFER_OFFSET_0],cursor1=r[mmVGT_STRMOUT_BUFFER_OFFSET_1];
+ for(unsigned invalid=0;invalid<5;++invalid) {
+    auto bad=std::to_array(follow);
+    if(invalid==0)bad[5]=uint32_t(-1);
+    if(invalid==1)bad[4]=0xfffffffe;
+    if(invalid==2)bad[3]=3;
+    if(invalid==3)bad[5]=100;
+    if(invalid==4)bad[4]=0;
+    gx2::execute(bad.data(),bad.size());
+    require(submitted==R.streamSubmissions && r[mmVGT_STRMOUT_BUFFER_OFFSET_0]==cursor0 &&
+            r[mmVGT_STRMOUT_BUFFER_OFFSET_1]==cursor1,"invalid indexed stream advanced a cursor");
+ }
+ fprintf(stderr,"[renderer smoke] indexed producer/consumer GPU gathers=%llu, invalid range guards passed\n",
+         (unsigned long long)(R.indexedGpuGathers-oldGathers));
+ stream_batch(false);
+ std::copy(saved.begin(),saved.end(),r);
+ vk::reset_shader_memoization();
+ fprintf(stderr,"[renderer smoke] indexed Latte exports, duplicate IDs, LE/BE 16/32, restart, base, instances and clipping passed\n");
+}
 // Same 24-byte stride and 62,424-byte prefix seen on the world map.
 // Emit vertices in an SSBO, then draw from that buffer before guest writeback.
 void stream_forward_check(Surface& target) {
@@ -1158,7 +1302,7 @@ int renderer_smoke_test() {
    cpu_overlay_check();
    depth_copy_check();
    volume_target_check();
-   Image rendered(64,64,0x1a);stream_forward_check(rendered.s);dynamic_uniform_check(rendered.s);vertex_window_check(rendered.s);triangle(rendered.s);
+   Image rendered(64,64,0x1a);stream_forward_check(rendered.s);indexed_stream_check();dynamic_uniform_check(rendered.s);vertex_window_check(rendered.s);triangle(rendered.s);
    if(R.tv.scan)destroy_surface_image(R.tv.scan.get());R.tv.scan=std::make_unique<Surface>();auto& scan=*R.tv.scan;scan.width=64;scan.height=64;scan.format=0x1a;scan.fmt=format_info(scan.format,false);create_surface_image(&scan,false);resample(&rendered.s,&scan,1);mark_gpu_written(&scan);
    auto capturePath=std::filesystem::temp_directory_path()/("wwhd-vulkan-smoke-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".png");
    request_tv_dump(capturePath.string(),0);swap();

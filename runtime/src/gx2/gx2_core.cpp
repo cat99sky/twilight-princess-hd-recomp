@@ -715,6 +715,8 @@ static void execute_op(Op op, const uint32* p, uint32 n, ListWord word) {
     case OP_DRAW:
     case OP_DRAW_INDEXED: {
         const bool indexed = op == OP_DRAW_INDEXED;
+        // Backends use address zero to distinguish a non-indexed draw.
+        if (indexed && !p[3]) break;
         const bool before = g_stream_out_active;
         if (p[0] & kStreamOutKnown)
             g_stream_out_active = (p[0] & kStreamOutEnabled) != 0;

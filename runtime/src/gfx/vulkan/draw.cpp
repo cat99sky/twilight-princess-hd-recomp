@@ -1565,7 +1565,7 @@ struct StreamOutCapture {
   struct Span { uint32_t guest = 0, bytes = 0, storageOffset = 0; int32_t shaderBaseBytes = 0; };
   std::array<Span, LATTE_NUM_STREAMOUT_BUFFER> slots{};
   Buffer storage{};
-  uint32_t verticesPerInstance = 0;
+  int32_t verticesPerInstance = 0; // negative for a guest vertex ID table at SSBO word zero
   // Mapped coherent storage. The producer and direct vertex consumers own separate fences.
 };
 
@@ -1799,7 +1799,7 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
         throw std::runtime_error("missing stream-out uniform offset");
       memcpy(supportUniforms.data() + offset, &value, sizeof(value));
     };
-    put(sh->uniforms.offset_verticesPerInstance, int32_t(streamOut->verticesPerInstance));
+    put(sh->uniforms.offset_verticesPerInstance, streamOut->verticesPerInstance);
     for (uint32_t i = 0; i < streamOut->slots.size(); ++i)
       if (sh->dec->streamoutBufferWriteMask[i])
         put(sh->uniforms.offset_streamoutBufferBase[i], streamOut->slots[i].shaderBaseBytes);
@@ -1891,9 +1891,9 @@ bool overlaps(const StreamOutCapture::Span& span, uint32_t addr, uint64_t end) {
 void submit_exports(const StreamOutCapture& capture, uint32_t vs, bool trace) {
   VkMemoryBarrier visible{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   visible.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-  visible.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+  visible.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
   vkCmdPipelineBarrier(command_buffer(), VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
-                       VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+                       VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                        0, 1, &visible, 0, nullptr, 0, nullptr);
   const auto slot = R.activeSubmission;
   const auto allocation = R.streamScratch;
@@ -1906,17 +1906,113 @@ void submit_exports(const StreamOutCapture& capture, uint32_t vs, bool trace) {
     finish_stream_output();
 }
 
-// Cemu's SSBO exports index by vertex and instance. For a non-indexed draw
-// this gives each invocation its own record, regardless of raster culling.
+// Follow Cemu's LatteIndices byte order. Keep one record per
+// non-restart occurrence, before raster-only topology expansion. A native
+// indexed draw could reuse an invocation for duplicates and race SSBO writes.
+struct ExportIndices {
+  std::vector<uint32_t> ids;
+  uint32_t maximum = 0;
+  bool gathered = false;
+};
+const char* decode_export_indices(const uint32_t* regs, uint32_t type, uint32_t address,
+                                  uint32_t count, int32_t base, ExportIndices& plan) {
+  if (type != 0 && type != 1 && type != 4 && type != 9) return "index-type";
+  const uint64_t bytes = uint64_t(count) * ((type == 0 || type == 4) ? 2 : 4);
+  if (address < 0x10000 || uint64_t(address) + bytes > (1ull << 32)) return "index-range";
+  if (count > R.properties.limits.maxStorageBufferRange / 4) return "storage-range";
+  resolve_stream_range(address, bytes);
+  // Point conversion only changes endianness and width. Remove the raw
+  // restart value before adding a signed base, keeping real UINT32_MAX distinct.
+  vk::convert_indices(mem::ptr(address), 1, count, type, false, 0, plan.ids);
+  const bool restart = (regs[mmVGT_MULTI_PRIM_IB_RESET_EN] & 1) != 0;
+  const uint32_t marker = regs[REGADDR::VGT_MULTI_PRIM_IB_RESET_INDX];
+  size_t n = 0;
+  plan.maximum = 0;
+  plan.gathered = false;
+  for (uint32_t value : plan.ids) {
+    if (restart && value == marker) continue;
+    const int64_t biased = int64_t(value) + base;
+    if (biased < 0 || biased > INT32_MAX) return "index-base";
+    if (n && biased != int64_t(plan.ids.front()) + int64_t(n)) plan.gathered = true;
+    plan.ids[n++] = uint32_t(biased);
+    plan.maximum = std::max(plan.maximum, uint32_t(biased));
+  }
+  plan.ids.resize(n);
+  return nullptr;
+}
+
+// Compact only the discard pass. Attribute offsets stay intact, even for a
+// fetch whose offset exceeds the original stride. The stride is in the PSO key.
+uint64_t export_stride(const BindingTrimMetadata& trim) {
+  return (trim.attributeEnd + 3) & ~uint64_t(3);
+}
+
+UploadSlice gather_export_vertices(uint32_t address, const BindingTrimMetadata& trim,
+                                   const ExportIndices& indices) {
+  const auto stride = export_stride(trim);
+  const auto sourceBytes = uint64_t(indices.maximum) * trim.stride + trim.attributeEnd;
+  auto dst = allocate_upload(indices.ids.size() * stride, 16);
+  UploadSlice src;
+  if (exportCount && !(trim.stride & 3) && !(trim.attributeEnd & 3) &&
+      stream_vertex(address, uint32_t(sourceBytes), src, true)) {
+    // As in Cemu's GPU buffer-cache copy, consume a preceding stream without
+    // exposing it to the CPU first. Duplicate source ranges are intentional.
+    const auto cmd = command_buffer();
+    std::array<VkBufferCopy, 128> regions;
+    uint32_t n = 0;
+    for (size_t i = 0; i < indices.ids.size(); ++i) {
+      const auto offset = src.offset + VkDeviceSize(indices.ids[i]) * trim.stride;
+      if (n && regions[n-1].srcOffset + regions[n-1].size == offset)
+        regions[n-1].size += stride;
+      else
+        regions[n++] = {offset, dst.offset + i * stride, stride};
+      if (n == regions.size() || i + 1 == indices.ids.size()) {
+        vkCmdCopyBuffer(cmd, src.buffer, dst.buffer, n, regions.data());
+        n = 0;
+      }
+    }
+    VkBufferMemoryBarrier ready{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    ready.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    ready.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+    ready.srcQueueFamilyIndex = ready.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ready.buffer = dst.buffer;
+    ready.offset = dst.offset;
+    ready.size = dst.size;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+                         0, 0, nullptr, 1, &ready, 0, nullptr);
+  } else {
+    resolve_stream_range(address, sourceBytes);
+    const auto* source = mem::ptr(address);
+    auto* mapped = static_cast<uint8_t*>(dst.mapped);
+    for (size_t i = 0; i < indices.ids.size(); ++i)
+      memcpy(mapped + i * stride, source + size_t(indices.ids[i]) * trim.stride, trim.attributeEnd);
+  }
+  return dst;
+}
+
 const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t firstVertex,
-                            uint32_t instances, unsigned long long drawId) {
+                            uint32_t instances, unsigned long long drawId, uint32_t indexType, uint32_t indexAddr) {
   static const bool disabled = [] {
     const char* value = getenv("WWHD_VK_STREAM_OUT");
     return value && !strcmp(value, "0");
   }();
   if (disabled || !R.enabledFeatures.vertexPipelineStoresAndAtomics) return "device-disabled";
   if (regs[REGADDR::VGT_GS_MODE] & 3) return "geometry-stage";
-  if (prim != 1 && prim != 2 && prim != 3 && prim != 4 && prim != 6) return "primitive";
+  if (prim != 1 && prim != 2 && prim != 3 && prim != 4 && prim != 6 &&
+      !(indexAddr && (prim == 5 || prim == 0x11 || prim == 0x12 || prim == 0x13 || prim == 0x14)))
+    return "primitive";
+  static thread_local ExportIndices indices;
+  if (indexAddr) {
+    if (const char* error = decode_export_indices(regs, indexType, indexAddr, count, int32_t(firstVertex), indices))
+      return error;
+    if (indices.ids.empty()) return nullptr;
+    count = uint32_t(indices.ids.size());
+    firstVertex = indices.gathered ? 0 : indices.ids.front();
+    // Only this discard pass uses points. The normal pass keeps its original
+    // indices, topology, primitive restart and base vertex.
+    prim = 1;
+  }
+  const bool gather = indexAddr && indices.gathered;
   if (uint64_t(firstVertex) + uint64_t(count) * instances > INT32_MAX) return "vertex-count";
 
   static thread_local std::array<uint32_t, gx2::kNumRegs> shaderRegs;
@@ -1932,8 +2028,9 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
   if (vs->mapping.tfStorageBindingPoint < 0) return "no-exports";
 
   StreamOutCapture capture;
-  capture.verticesPerInstance = count;
-  VkDeviceSize storageSize = 0;
+  capture.verticesPerInstance = gather ? -int32_t(count) : int32_t(count);
+  const VkDeviceSize idBytes = gather ? VkDeviceSize(count) * sizeof(uint32_t) : 0;
+  VkDeviceSize storageSize = idBytes;
   for (uint32_t slot = 0; slot < capture.slots.size(); ++slot) {
     if (!vs->dec->streamoutBufferWriteMask[slot]) continue;
     const uint64_t base = uint64_t(regs[mmVGT_STRMOUT_BUFFER_BASE_0 + slot * 4]) << 8;
@@ -1953,13 +2050,28 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
                            uint32_t(storageSize), int32_t(int64_t(storageSize) - int64_t(firstBytes))};
     storageSize += bytes;
   }
-  if (!storageSize) return "empty-storage";
+  if (storageSize == idBytes) return "empty-storage";
   if (std::none_of(capture.slots.begin(), capture.slots.end(), [](const auto& span) { return span.bytes != 0; }))
     return "no-space";
   for (const auto& group : fs->bufferGroups) {
     const auto base = mmSQ_VTX_ATTRIBUTE_BLOCK_START + group.attributeBufferIndex * 7;
     const uint64_t size = uint64_t(r[base + 1]) + 1;
     if (r[base] < 0x10000 || uint64_t(r[base]) + size > (1ull << 32)) return "vertex-range";
+    if (indexAddr) {
+      const auto trim = binding_trim_metadata(r, vs, group);
+      if (!trim.supported) return "vertex-layout";
+      if (!trim.rate) continue;
+      const bool perVertex = *trim.rate == LatteConst::VertexFetchType2::VERTEX_DATA;
+      const uint64_t maxIndex = perVertex ? indices.maximum : instances - 1;
+      if (maxIndex * trim.stride + trim.attributeEnd > size) return "vertex-range";
+      if (gather && perVertex && trim.stride) {
+        const auto stride = export_stride(trim);
+        if (stride > R.properties.limits.maxVertexInputBindingStride || stride > UINT16_MAX)
+          return "vertex-layout";
+        if (count * stride > R.properties.limits.maxStorageBufferRange) return "vertex-storage";
+        shaderRegs[base + 2] = (r[base + 2] & ~(0xffffu << 11)) | (uint32_t(stride) << 11);
+      }
+    }
   }
 
   std::array<Surface*, 8> colors{};
@@ -1971,6 +2083,7 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
     if (span.bytes) resolve_stream_range(span.guest, span.bytes);
   capture.storage = stream_scratch(storageSize);
   seed_stream_output(capture);
+  if (gather) memcpy(capture.storage.mapped, indices.ids.data(), idBytes);
 
   auto stage = bind_stage(r, vs, p.sets[0], p.dynamicUniforms, 1, 1, colors, nullptr, nullptr, drawId, &capture);
   if (!stage.set) return "unbound-sampled-image";
@@ -1980,14 +2093,17 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
                           stage.dynamicOffsetCount, stage.dynamicOffsets.data());
   for (const auto& group : fs->bufferGroups) {
     const auto base = mmSQ_VTX_ATTRIBUTE_BLOCK_START + group.attributeBufferIndex * 7;
-    const auto trim = binding_trim_metadata(r, vs, group);
+    const auto trim = binding_trim_metadata(regs, vs, group);
     const VertexExtent extent{true, trim.rate == LatteConst::VertexFetchType2::INSTANCE_DATA
                                     ? instances - 1 : firstVertex + count - 1};
     const uint32_t copied = trim.supported
         ? vertex_prefix_size(r[base + 1] + 1, trim.stride, trim.attributeEnd, extent) : r[base + 1] + 1;
     UploadSlice slice;
-    if (!stream_vertex(r[base], copied, slice))
+    if (gather && trim.stride && trim.rate == LatteConst::VertexFetchType2::VERTEX_DATA) {
+      slice = gather_export_vertices(r[base], trim, indices);
+    } else if (!stream_vertex(r[base], copied, slice)) {
       slice = snapshot(mem::ptr(r[base]), copied, 4);
+    }
     vkCmdBindVertexBuffers(cmd, group.attributeBufferIndex, 1, &slice.buffer, &slice.offset);
   }
 
@@ -2002,6 +2118,7 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
   vkCmdDraw(cmd, count, instances, firstVertex, 0);
   vkCmdEndRendering(cmd);
   submit_exports(capture, regs[mmSQ_PGM_START_VS], drawId != 0);
+  if (indexAddr) ++R.indexedExports;
   // GX2 observes advancement when the draw is issued, not on CPU writeback.
   for (size_t slot = 0; slot < capture.slots.size(); ++slot)
     if (capture.slots[slot].bytes)
@@ -2150,7 +2267,7 @@ void resolve_stream_range(uint32_t address, uint64_t size, bool cpuOverwrite) {
       if (overlaps(span, address, end)) return publish_exports(address, cpuOverwrite ? end : 0);
 }
 
-bool stream_vertex(uint32_t address, uint32_t size, UploadSlice& out) {
+bool stream_vertex(uint32_t address, uint32_t size, UploadSlice& out, bool gather) {
   if (!exportCount || !size) return false;
   const uint64_t end = uint64_t(address) + size;
   if (end > 0x100000000ull) {
@@ -2177,8 +2294,11 @@ bool stream_vertex(uint32_t address, uint32_t size, UploadSlice& out) {
   if (!match) return false;
   out = {match->allocation.buffer, offset, size, nullptr};
   match->bound = true;
-  ++R.streamDirect;
-  R.streamDirectBytes += size;
+  if (gather) ++R.indexedGpuGathers;
+  else {
+    ++R.streamDirect;
+    R.streamDirectBytes += size;
+  }
   return true;
 }
 
@@ -2220,7 +2340,8 @@ Buffer stream_scratch(VkDeviceSize bytes) {
     R.idleStreams.pop_back();
   }
   if (scratch.size < bytes) {
-    auto next = create_buffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+    auto next = create_buffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
         VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
     if (scratch.buffer) defer_buffer(scratch);
@@ -2330,7 +2451,7 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
   bool streamOutWritten = false;
   if (gx2::stream_out_active()) {
     if (streamTrace) trace_stream_out_targets(r, frame, streamSequence, traceStreamInput);
-    const char* reason = indexAddr ? "indexed" : draw_stream_out(r, prim, count, baseVertex, instances, drawId);
+    const char* reason = draw_stream_out(r, prim, count, baseVertex, instances, drawId, indexType, indexAddr);
     streamOutWritten = reason == nullptr;
     static unsigned reports = 0;
     if (reason && (reports < 16 || traceStreamInput)) {

@@ -7,7 +7,7 @@
 ## YWW Vulkan updates
 
 - [ZeldaWWHDRecomp v0.6.2](https://github.com/ZeldaWWHDRecomp/ZeldaWWHDRecomp/tree/0ba6a4bc62fd3ea931bd253b61f4296dc55ee391/runtime/src/gfx/vulkan) contributors, MPL-2.0. Imported interval_index.h, program_hash_cache.h, sampler_filtering.h, attachment_view_usage.h, validation_diagnostics.h and texture_budget.h with their tests (budget cases extracted from artistic_mips_test.cpp). Adapted the footprint checks and shader program write tracking to this renderer.
-- [Cemu Latte](https://github.com/cemu-project/Cemu/tree/c9f3f1b43562e819a393f1cc92ce877484aeb368/src/Cafe/HW/Latte) provided the behavioral reference for mip and layer ranges, image reuse, sampler LOD and stream-out range forwarding. The Vulkan overlay path also uses the bundled LatteAddrLib for micro and macro tile addressing.
+- [Cemu Latte](https://github.com/cemu-project/Cemu/tree/c9f3f1b43562e819a393f1cc92ce877484aeb368/src/Cafe/HW/Latte) provided the behavioral reference for mip and layer ranges, image reuse, sampler LOD and stream-out range forwarding. The indexed export pass follows [LatteIndices](https://github.com/cemu-project/Cemu/blob/c9f3f1b43562e819a393f1cc92ce877484aeb368/src/Cafe/HW/Latte/Core/LatteIndices.cpp) for index formats and adapts the bundled LatteDecompilerEmitGLSL.cpp to keep guest vertex IDs separate from ordered storage writes. The Vulkan overlay path also uses the bundled LatteAddrLib for micro and macro tile addressing.
 
 ## How this was made
 

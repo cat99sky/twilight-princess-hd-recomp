@@ -305,7 +305,7 @@ static void execute_one(Op op, const uint32* p, uint32 n, ListWord word = {});
 // queue that a render thread turns into Metal work. WWHD_NO_RENDER_THREAD=1 executes inline.
 static const bool g_render_thread = getenv("WWHD_NO_RENDER_THREAD") == nullptr;
 static std::mutex g_q_mutex;
-static std::condition_variable g_q_cv, g_q_done_cv;
+static std::condition_variable g_q_cv, g_q_done_cv, g_swap_progress;
 static std::vector<uint32> g_q_pending, g_q_work;
 static bool g_q_waiting = false;
 static uint64_t g_fence_issued = 0, g_fence_done = 0;
@@ -739,6 +739,7 @@ static void execute_op(Op op, const uint32* p, uint32 n, ListWord word) {
     case OP_SWAP:
         if (n) render::set_frame_aspect(gx2::bitsf(p[0]));  // aspect ratio from the next frame on (aspect.cpp)
         render::swap();
+        g_swap_progress.notify_all();
         break;
     case OP_SETUP_CONTEXT:
         g_contexts[p[0]].assign(kNumRegs, 0);
@@ -1112,6 +1113,36 @@ HLE(gx2, GX2DrawDone) {
     render_sync(kSyncDrawDone);
     ret(c, 1);
 }
+// Reserve before enqueueing, including when several guest cores swap. Waiting
+// for a single vblank is insufficient when the renderer is multiple frames late.
+static uint64_t reserve_flip() {
+    for (;;) {
+        uint64_t due, swap;
+        {
+            std::lock_guard<std::mutex> lk(g_flip_mutex);
+            update_flips();
+            if (uncapped_benchmark() || g_pending_flips.size() < 2) {
+                g_pending_flips.push_back({vsync_index(), ++g_swap_count});
+                return g_swap_count;
+            }
+            due = flip_due(g_pending_flips.front());
+            swap = g_pending_flips.front().swap;
+        }
+        const auto deadline = tick_time(due);
+        if (deadline > std::chrono::steady_clock::now()) {
+            threads::park_sleep_until(deadline);
+        } else {
+            // Neither lock is held when reacquiring a guest core. Completion is
+            // atomic; a missed wake or a change to uncapped mode must also recover.
+            BlockingScope b;
+            std::unique_lock<std::mutex> lk(g_flip_mutex);
+            g_swap_progress.wait_for(lk, std::chrono::milliseconds(2), [swap] {
+                return render::frames_completed() >= swap;
+            });
+        }
+    }
+}
+
 HLE(gx2, GX2SwapScanBuffers) {
     // debug: WWHD_TRACE_SWAP=n logs the guest call chain of the first n swaps
     static int trace = getenv("WWHD_TRACE_SWAP") ? atoi(getenv("WWHD_TRACE_SWAP")) : 0;
@@ -1128,32 +1159,12 @@ HLE(gx2, GX2SwapScanBuffers) {
         }
         LOG("%s", buf);
     }
+    const uint64_t swapNumber = reserve_flip();
     float a = aspect::on_swap();  // aspect ratio of the next frame (game projections, render targets)
     uint32 ab;
     memcpy(&ab, &a, 4);
     interp::step_done();
     emit_host(OP_SWAP, {ab, 0u});  // 0: a new logic step (render-thread profiler; no hold passes at 30 fps)
-    uint64_t front_due = 0;
-    bool wait_for_slot = false;
-    {
-        std::lock_guard<std::mutex> lk(g_flip_mutex);
-        update_flips();
-        g_swap_count++;
-        g_pending_flips.push_back({vsync_index(), g_swap_count});
-        // The hardware swap blocks until a flip slot frees up (double buffering), which is what
-        // paces games that never call GX2WaitForVsync. Without this the queue grows without
-        // bound and the game logic free-runs far above the display rate.
-        if (!uncapped_benchmark() && g_pending_flips.size() > 2) {
-            front_due = flip_due(g_pending_flips.front());
-            wait_for_slot = true;
-        }
-    }
-    if (wait_for_slot) {
-        BlockingScope b;
-        threads::park_sleep_until(tick_time(front_due));
-        std::lock_guard<std::mutex> lk(g_flip_mutex);
-        update_flips();
-    }
     // debug: WWHD_LOG_SLOW_SWAP=ms logs swaps that came more than ms after the previous one
     static const double slow_ms = getenv("WWHD_LOG_SLOW_SWAP") ? atof(getenv("WWHD_LOG_SLOW_SWAP")) : 0;
     if (slow_ms > 0) {
@@ -1161,17 +1172,53 @@ HLE(gx2, GX2SwapScanBuffers) {
         auto now = std::chrono::steady_clock::now();
         double ms = std::chrono::duration<double, std::milli>(now - prev).count();
         prev = now;
-        if (ms > slow_ms) LOG("[gx2] slow swap %llu: %.1f ms", (unsigned long long)g_swap_count, ms);
+        if (ms > slow_ms) LOG("[gx2] slow swap %llu: %.1f ms", (unsigned long long)swapNumber, ms);
     }
-    if (g_swap_count % 300 == 1) {
+    if (swapNumber % 300 == 1) {
         static auto last = std::chrono::steady_clock::now();
         auto now = std::chrono::steady_clock::now();
         double s = std::chrono::duration<double>(now - last).count();
         last = now;
-        LOG("[gx2] frame %llu, %.1f swaps/s, swap interval %u, draws %llu", (unsigned long long)g_swap_count, 300 / s, g_swap_interval, (unsigned long long)g_stat_draws.load(std::memory_order_relaxed));
+        LOG("[gx2] frame %llu, %.1f swaps/s, swap interval %u, draws %llu", (unsigned long long)swapNumber, 300 / s, g_swap_interval, (unsigned long long)g_stat_draws.load(std::memory_order_relaxed));
         if (getenv("WWHD_SCHED_STATS")) threads::report_sched();
     }
 }
+#ifdef WWHD_HAS_VULKAN
+// Isolated smoke process only. Stall the real render consumer for several vsyncs,
+// then require all 64 swaps to execute after the stall is released.
+namespace gx2 {
+bool swap_backpressure_test() {
+    if (!g_render_thread || uncapped_benchmark() || render::frames_completed()) return false;
+    std::unique_lock<std::recursive_mutex> stall(g_exec_mutex);
+    std::atomic<unsigned> issued{0};
+    std::thread producer([&] {
+        Cpu cpu{};
+        for (int i = 0; i < 64; ++i) {
+            imp_gx2_GX2SwapScanBuffers(&cpu);
+            ++issued;
+        }
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (issued < 2 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(70));
+    size_t depth;
+    {
+        std::lock_guard<std::mutex> lk(g_flip_mutex);
+        depth = g_pending_flips.size();
+    }
+    const bool bounded = issued == 2 && depth == 2 && render::frames_completed() == 0;
+    stall.unlock();
+    producer.join();
+    render_sync();
+    const auto done = render::frames_completed();
+    fprintf(stderr, "[swap smoke] stalled depth=%zu issued=%u completed=%llu\n",
+            depth, issued.load(), (unsigned long long)done);
+    return bounded && issued == 64 && done == 64;
+}
+} // namespace gx2
+#endif
+
 HLE(gx2, GX2GetSwapStatus) {
     std::lock_guard<std::mutex> lk(g_flip_mutex);
     update_flips();

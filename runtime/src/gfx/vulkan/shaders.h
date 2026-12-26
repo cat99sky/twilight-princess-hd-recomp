@@ -34,6 +34,7 @@ struct Shader {
     std::string error;
     bool ready() const { return dec && !spirv.empty() && error.empty(); }
 };
+bool program_hash_smoke_test();
 void select_renderer();
 // Pass the renderer frame to revalidate program bytes once per frame. Omitting
 // it keeps immediate revalidation for standalone callers and shader tools.

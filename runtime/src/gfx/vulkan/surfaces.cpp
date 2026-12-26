@@ -1,5 +1,8 @@
 #include "mods/cemu_pack.h"
 // Guest surfaces backed by Vulkan images. LatteAddrLib supplies guest tiling geometry.
+#include "interval_index.h"
+#include "texture_budget.h"
+#include "attachment_view_usage.h"
 #include "backend.h"
 #include "buffer_cache.h"
 #include "render_prof.h"
@@ -494,6 +497,7 @@ void create_surface_image(Surface* s, bool forRendering, VkExtent3D explicitExte
     if(s->mips>maxMips)throw std::runtime_error("GX2 surface requests too many mip levels");
     VkFormatProperties properties{}; vkGetPhysicalDeviceFormatProperties(R.physicalDevice,s->fmt.pixel,&properties);
     auto features=properties.optimalTilingFeatures;
+    s->linearFilter=(features&VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)!=0;
     VkFormatFeatureFlags required=VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT|VK_FORMAT_FEATURE_TRANSFER_SRC_BIT|VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     auto attachment=s->fmt.depth?VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT:VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
     if(forRendering)required|=attachment;
@@ -512,6 +516,7 @@ void create_surface_image(Surface* s, bool forRendering, VkExtent3D explicitExte
     try {
         check_vk(vkCreateImage(R.device,&imageInfo,nullptr,&s->image),"create image");
         VkMemoryRequirements needs{};vkGetImageMemoryRequirements(R.device,s->image,&needs);
+        s->imageBytes=needs.size;
         VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};allocation.allocationSize=needs.size;
         allocation.memoryTypeIndex=memory_type(needs.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         check_vk(vkAllocateMemory(R.device,&allocation,nullptr,&s->memory),"allocate image memory");
@@ -548,6 +553,10 @@ VkImageView layer_view(Surface* s,uint32_t layer) {
         VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};info.image=s->image;
         info.viewType=s->imageType==VK_IMAGE_TYPE_1D?VK_IMAGE_VIEW_TYPE_1D:VK_IMAGE_VIEW_TYPE_2D;info.format=s->fmt.pixel;
         info.subresourceRange={s->aspect,0,1,layer,1};
+        static const bool restrictUsage=attachment_view_usage_wanted(R.properties.vendorID,getenv("WWHD_VK_ATTACHMENT_VIEW_USAGE"));
+        VkImageViewUsageCreateInfo viewUsage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
+        viewUsage.usage=attachment_view_usage(s->usage,s->fmt.depth);
+        if(restrictUsage && viewUsage.usage)info.pNext=&viewUsage;
         check_vk(vkCreateImageView(R.device,&info,nullptr,&s->layerViews[layer]),"create attachment layer view");
     }
     return s->layerViews[layer];
@@ -575,7 +584,7 @@ VkImageView sampled_texture_view(Surface* s,const uint32_t* texWords) {
         throw std::runtime_error("Vulkan sampled cube requires a cube-compatible backing image");
     uint32_t selectors[4]={uint32_t(w4.get_DST_SEL_X()),uint32_t(w4.get_DST_SEL_Y()),uint32_t(w4.get_DST_SEL_Z()),uint32_t(w4.get_DST_SEL_W())};
     static const VkComponentSwizzle mapping[8]={VK_COMPONENT_SWIZZLE_R,VK_COMPONENT_SWIZZLE_G,VK_COMPONENT_SWIZZLE_B,VK_COMPONENT_SWIZZLE_A,VK_COMPONENT_SWIZZLE_ZERO,VK_COMPONENT_SWIZZLE_ONE,VK_COMPONENT_SWIZZLE_ZERO,VK_COMPONENT_SWIZZLE_ZERO};
-    uint32_t key=uint32_t(type)<<12;for(unsigned i=0;i<4;++i)key|=(s->fmt.depth?i:selectors[i])<<(i*3);
+    uint64_t key=uint64_t(type)<<12;for(unsigned i=0;i<4;++i)key|=(s->fmt.depth?i:selectors[i])<<(i*3);
     // A GPU-written RGBA8 image may be reused through its linear or sRGB alias.
     // Texture decode follows the sampling descriptor, independent of the attachment.
     VkFormat viewFormat = s->fmt.pixel;
@@ -589,6 +598,21 @@ VkImageView sampled_texture_view(Surface* s,const uint32_t* texWords) {
             viewFormat = w4.get_FORCE_DEGAMMA() ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
     }
     if (viewFormat != s->fmt.pixel) key |= 1u << 16;
+    // GX2 has inclusive mip and slice bounds. Shader level/layer zero is
+    // relative to this view, including for an array with only one visible layer.
+    Latte::LATTE_SQ_TEX_RESOURCE_WORD5_N w5;
+    memcpy(&w5,texWords+5,sizeof(w5));
+    uint32_t firstMip=std::min<uint32_t>(w4.get_BASE_LEVEL(),s->mips-1);
+    uint32_t lastMip=std::clamp<uint32_t>(w5.get_LAST_LEVEL(),firstMip,s->mips-1);
+    uint32_t firstLayer=threeD?0:std::min<uint32_t>(w5.get_BASE_ARRAY(),s->arrayLayers-1);
+    uint32_t lastLayer=std::clamp<uint32_t>(w5.get_LAST_ARRAY(),firstLayer,s->arrayLayers-1);
+    uint32_t layers=(type==VK_IMAGE_VIEW_TYPE_1D||type==VK_IMAGE_VIEW_TYPE_2D||threeD)?1:lastLayer-firstLayer+1;
+    if(cube) {
+        firstLayer-=firstLayer%6;
+        layers=type==VK_IMAGE_VIEW_TYPE_CUBE?6:std::min(s->arrayLayers-firstLayer,((lastLayer-firstLayer)/6+1)*6);
+    }
+    key|=(uint64_t(firstMip)<<17)|(uint64_t(lastMip)<<21)|
+         (uint64_t(firstLayer)<<25)|(uint64_t(layers-1)<<38);
     auto found=s->sampledViews.find(key);if(found!=s->sampledViews.end())return found->second;
     VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};info.image=s->image;info.viewType=type;info.format=viewFormat;
     VkImageViewUsageCreateInfo sampledUsage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
@@ -596,8 +620,8 @@ VkImageView sampled_texture_view(Surface* s,const uint32_t* texWords) {
     if (viewFormat != s->fmt.pixel) info.pNext = &sampledUsage;
     // Comparison samplers require a depth-only, identity-component view.
     if(!s->fmt.depth)info.components={mapping[selectors[0]],mapping[selectors[1]],mapping[selectors[2]],mapping[selectors[3]]};
-    uint32_t layers=(type==VK_IMAGE_VIEW_TYPE_1D||type==VK_IMAGE_VIEW_TYPE_2D||threeD)?1:type==VK_IMAGE_VIEW_TYPE_CUBE?6:s->arrayLayers;
-    info.subresourceRange={VkImageAspectFlags(s->fmt.depth?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT),0,s->mips,0,layers};
+    info.subresourceRange={VkImageAspectFlags(s->fmt.depth?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT),
+                           firstMip,lastMip-firstMip+1,firstLayer,layers};
     VkImageView view=VK_NULL_HANDLE;check_vk(vkCreateImageView(R.device,&info,nullptr,&view),"create sampled texture view");s->sampledViews.emplace(key,view);return view;
 }
 // ---------------------------------------------------------------- scaled copies without blits
@@ -737,7 +761,7 @@ VkPipeline depth_copy_pipeline(const FormatInfo& fmt,bool stencilPass) {
 // a 2D view of one level and layer of a depth/stencil surface, for sampling one aspect; kept with the
 // surface's other sampled views (destroyed with its image) under keys sampled_texture_view never makes
 VkImageView depth_copy_source_view(Surface* s,VkImageAspectFlags aspect,uint32_t level,uint32_t layer) {
-    const uint32_t key=0x80000000u|(aspect==VK_IMAGE_ASPECT_STENCIL_BIT?0x40000000u:0)|(level<<20)|layer;
+    const uint64_t key=(1ull<<63)|(aspect==VK_IMAGE_ASPECT_STENCIL_BIT?1ull<<62:0)|(uint64_t(level)<<32)|layer;
     if(auto it=s->sampledViews.find(key);it!=s->sampledViews.end())return it->second;
     VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};info.image=s->image;info.viewType=VK_IMAGE_VIEW_TYPE_2D;info.format=s->fmt.pixel;
     info.subresourceRange={aspect,level,1,layer,1};
@@ -890,6 +914,7 @@ static Surface* rescale(Surface* s) {
     try { resample(s,&replacement,s->arrayLayers,1,1,0,0); }
     catch(...) { destroy_surface_image(&replacement);throw; }
     destroy_surface_image(s);
+    s->imageBytes=replacement.imageBytes;s->linearFilter=replacement.linearFilter;
     s->image=replacement.image;s->memory=replacement.memory;s->view=replacement.view;
     s->extent=replacement.extent;s->layout=replacement.layout;s->usage=replacement.usage;s->createFlags=replacement.createFlags;s->scale=replacement.scale;s->ax=replacement.ax;s->ay=replacement.ay;s->sx=replacement.sx;s->sy=replacement.sy;
     forget_texture_views();return s;
@@ -926,6 +951,67 @@ static Surface* adopt_newer_alias(Surface* s) {
     mark_gpu_written(s);
     return s;
 }
+// Surface nodes are stable. Only their Vulkan images can be evicted.
+// A small insertion tail avoids rebuilding a large index for every new texture.
+using SurfaceIndex=IntervalIndex<Surface*>;
+static SurfaceIndex footprintIndex;
+static std::vector<Surface*> pendingSurfaces;
+static void reset_footprints() {
+    footprintIndex.clear();
+    pendingSurfaces.clear();
+}
+static Surface* touch_surface(Surface* s) {
+    if(s->evicted) {
+        create_surface_image(s,false);
+        s->evicted=false;
+        s->dirty=true;
+        s->lastCheckedFrame=~0ull;
+    }
+    s->lastUsed=R.frame;
+    return s;
+}
+// Only reclaim images whose entire contents can be reconstructed from guest RAM.
+// Nodes and guest footprints stay live; descriptor storage retires with its submission.
+uint64_t trim_texture_cache(uint64_t budget, uint64_t idle, uint64_t pin) {
+    std::vector<Surface*> textures;
+    std::vector<texture_budget::Candidate> candidates;
+    uint64_t total=0;
+    for(auto& [addr,ptr]:R.surfaces) {
+        auto* s=ptr.get();
+        if(!s->image || !s->watched || s->gpuWritten || s->isDepth ||
+           s->extent.width!=s->width || s->extent.height!=s->height)continue;
+        candidates.push_back({s->lastUsed,s->imageBytes,textures.size()});
+        textures.push_back(s);
+        total+=s->imageBytes;
+    }
+    if(!idle && (!budget || total<=budget))return 0;
+    uint64_t released=0;
+    for(size_t index:texture_budget::select(std::move(candidates),total,R.frame,budget,idle,pin)) {
+        Surface* s=textures[index];
+        released+=s->imageBytes;
+        destroy_surface_image(s);
+        s->evicted=true;
+        s->dirty=true;
+        s->lastCheckedFrame=~0ull;
+    }
+    return released;
+}
+void texture_budget_step() {
+    static const auto policy=[] {
+        VkPhysicalDeviceMemoryProperties props{};
+        vkGetPhysicalDeviceMemoryProperties(R.physicalDevice,&props);
+        uint64_t bytes=0;
+        for(uint32_t i=0;i<props.memoryHeapCount;++i)
+            if(props.memoryHeaps[i].flags&VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                bytes=std::max<uint64_t>(bytes,props.memoryHeaps[i].size);
+        auto p=texture_budget::policy(false,getenv("WWHD_VK_TEXTURE_BUDGET"),bytes,0,-1);
+        if(auto* mb=getenv("WWHD_VK_TEXTURE_BUDGET_MB");mb && atoi(mb)>0)
+            p.budget=uint64_t(std::min(atoi(mb),65536))<<20;
+        return p;
+    }();
+    if(policy.on && R.frame%policy.every==0)
+        trim_texture_cache(policy.budget,policy.idle,policy.pin);
+}
 Surface* find_or_create_surface(const SurfaceDesc& d,bool forRendering) {
     if(!d.addr)return nullptr;
     auto range=R.surfaces.equal_range(d.addr);
@@ -935,8 +1021,12 @@ Surface* find_or_create_surface(const SurfaceDesc& d,bool forRendering) {
     // (sampled_texture_view cannot view a 2D image as a volume or the other way round)
     auto dimType=[](uint32_t dim){auto e=static_cast<Latte::E_DIM>(dim);
         return e==Latte::E_DIM::DIM_1D||e==Latte::E_DIM::DIM_1D_ARRAY?VK_IMAGE_TYPE_1D:e==Latte::E_DIM::DIM_3D?VK_IMAGE_TYPE_3D:VK_IMAGE_TYPE_2D;};
+    const bool cube=static_cast<Latte::E_DIM>(d.dim)==Latte::E_DIM::DIM_CUBEMAP;
+    auto compatible=[&](Surface* s) {
+        return s->imageType==dimType(d.dim) && (!cube || (s->createFlags&VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT));
+    };
     auto consider=[&](Surface* s){
-        if(s->imageType!=dimType(d.dim))return;
+        if(!compatible(s))return;
         if(!rendered||score(s)>score(rendered))rendered=s;};
     for(auto it=range.first;it!=range.second;++it) {
         auto* s=it->second.get();
@@ -945,22 +1035,31 @@ Surface* find_or_create_surface(const SurfaceDesc& d,bool forRendering) {
         // a render target is one level: don't adopt a texture made first by sampling the address
         // with a mip chain (rendering would define level 0 only; see metal_surfaces.mm, issue #47)
         if(forRendering&&s->mips>1)continue;
-        // a volume and a 2D array of the same size are different images (a volume's slices are its depth)
-        bool sameVolume=(s->imageType==VK_IMAGE_TYPE_3D)==(dimType(d.dim)==VK_IMAGE_TYPE_3D);
-        if(s->width==d.width&&s->height==d.height&&s->format==d.format&&s->slices==d.slices&&sameVolume&&
+        if(!compatible(s)) continue;
+        // Match the backing layout separately from the requested view. Render
+        // registers don't always describe pitch/swizzle like sampler registers.
+        // Preserve GPU aliases, but never decode new guest bytes with old geometry.
+        if(!s->gpuWritten && (s->pitch!=d.pitch || s->tileMode!=d.tileMode ||
+                s->swizzle!=d.swizzle || (d.mips>1 && s->mipAddr!=d.mipAddr))) continue;
+        if(s->width==d.width&&s->height==d.height&&s->format==d.format&&s->slices==d.slices&&
            (forRendering||s->mips>=d.mips||s->gpuWritten)) {
-            if(forRendering)return adopt_newer_alias(rescale(s));
+            if(forRendering)return adopt_newer_alias(rescale(touch_surface(s)));
             if(!exact||s->writeSeq>exact->writeSeq)exact=s;
         } else if(!forRendering&&s->gpuWritten&&(s->format&0x3f)==(d.format&0x3f))consider(s);
     }
-    if(exact&&(exact->gpuWritten||!rendered||exact->writeSeq>rendered->writeSeq))return exact->gpuWritten?adopt_newer_alias(exact):exact;
-    if(rendered)return rendered;if(exact)return exact;
+    if(exact&&(exact->gpuWritten||!rendered||exact->writeSeq>rendered->writeSeq)) {
+        touch_surface(exact);
+        return exact->gpuWritten?adopt_newer_alias(exact):exact;
+    }
+    if(rendered)return touch_surface(rendered);
     auto s=std::make_unique<Surface>();
     s->addr=d.addr;s->mipAddr=d.mipAddr;s->width=std::max(d.width,1u);s->height=std::max(d.height,1u);
     s->slices=std::max(d.slices,1u);s->pitch=d.pitch;s->mips=forRendering?1:std::max(d.mips,1u);
     s->format=d.format;s->dim=d.dim;s->tileMode=d.tileMode;s->swizzle=d.swizzle;s->isDepth=d.isDepth;
     s->fmt=format_info(d.format,d.isDepth);create_surface_image(s.get(),forRendering);
     auto* raw=s.get();R.surfaces.emplace(d.addr,std::move(s));
+    raw->lastUsed=R.frame;
+    pendingSurfaces.push_back(raw);
     // format views of one guest surface (adopt_newer_alias): flag them once, so lookups stay cheap
     if(!raw->isDepth&&!raw->fmt.compressed&&raw->fmt.convert==Convert::NONE) {
         auto views=R.surfaces.equal_range(d.addr);
@@ -985,6 +1084,37 @@ static uint32_t mip_base(Surface* s,uint32_t level) {
         static_cast<Latte::E_DIM>(s->dim),static_cast<Latte::E_HWTILEMODE>(s->tileMode),s->swizzle,0,level,0,&address,&size,&sub);
     cached.address=address;cached.addressValid=true;
     return cached.address;
+}
+// Host-coherent, submission-owned slices retire with the command buffer.
+// Keep a per-submission cap so a loading burst cannot grow every arena forever.
+static void upload_pixels(Surface* s, const std::vector<uint8_t>& packed,
+                          std::vector<VkBufferImageCopy>& copies) {
+    static const uint64_t cap=[]() -> uint64_t {
+        const char* mode=getenv("WWHD_VK_TEXTURE_STAGING");
+        if(mode && !strcmp(mode,"buffer"))return 0;
+        const char* mb=getenv("WWHD_VK_TEXTURE_STAGING_MB");
+        return uint64_t(mb?std::clamp(atoi(mb),0,256):16)<<20;
+    }();
+    static uint64_t generation=~0ull, used=0;
+    const auto cmd=command_buffer();
+    if(generation!=R.submissionGeneration) { generation=R.submissionGeneration;used=0; }
+    Buffer separate{};
+    UploadSlice slice;
+    if(packed.size()<=cap-used && 16%std::max(1u,uint32_t(s->fmt.hostBytesPerBlock))==0) {
+        slice=allocate_upload(packed.size(),16);
+        used+=packed.size();
+    } else {
+        separate=create_buffer(packed.size(),VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        slice={separate.buffer,0,separate.size,separate.mapped};
+        defer_buffer(separate);
+    }
+    if(!slice.mapped)throw std::runtime_error("Vulkan texture staging allocation is not mapped");
+    memcpy(slice.mapped,packed.data(),packed.size());
+    for(auto& region:copies)region.bufferOffset+=slice.offset;
+    rprof::add_upload(rprof::kUpTexture,packed.size());
+    vkCmdCopyBufferToImage(cmd,slice.buffer,s->image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           uint32_t(copies.size()),copies.data());
 }
 void upload_surface(Surface* s) {
     if(!s||!s->image||s->gpuWritten)return;
@@ -1026,6 +1156,20 @@ void upload_surface(Surface* s) {
     for(uint32_t level=0;level<levels;++level)
         hash=(hash^content_hash(mem::ptr(ranges[level].first),size_t(ranges[level].second)))*1099511628211ull;
     if(!s->dirty&&hash==s->contentHash)return;
+    if(s->extent.width!=s->width || s->extent.height!=s->height) {
+        Surface temp{};
+        temp.addr=s->addr;temp.width=s->width;temp.height=s->height;temp.pitch=s->pitch;
+        temp.dim=s->dim;temp.slices=s->slices;temp.format=s->format;temp.fmt=s->fmt;
+        temp.tileMode=s->tileMode;temp.swizzle=s->swizzle;temp.isDepth=s->isDepth;
+        create_surface_image(&temp,false);
+        try {
+            upload_surface(&temp);
+            resample(&temp,s,s->arrayLayers);
+        } catch(...) {destroy_surface_image(&temp);throw;}
+        destroy_surface_image(&temp);
+        s->contentHash=hash;s->writeSeq=next_write_seq();s->dirty=false;
+        return;
+    }
     end_encoder();transition_image(s,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
     for(uint32_t level=0;level<s->mips;++level) {
         std::vector<uint8_t> data;uint32_t w,h,slices;decode_level(s,level,mip_base(s,level),data,w,h,slices);
@@ -1043,12 +1187,7 @@ void upload_surface(Surface* s) {
             packed=std::move(data);
             VkBufferImageCopy copy{};copy.imageSubresource={s->aspect,level,0,layers};copy.imageExtent={w,h,threeD?slices:1};copies.push_back(copy);
         }
-        Buffer staging=create_buffer(packed.size(),VK_BUFFER_USAGE_TRANSFER_SRC_BIT,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        if(!staging.mapped){defer_buffer(staging);throw std::runtime_error("Vulkan texture staging allocation is not mapped");}
-        memcpy(staging.mapped,packed.data(),packed.size());
-        rprof::add_upload(rprof::kUpTexture,packed.size());
-        vkCmdCopyBufferToImage(command_buffer(),staging.buffer,s->image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,uint32_t(copies.size()),copies.data());
-        defer_buffer(staging);
+        upload_pixels(s,packed,copies);
     }
     transition_image(s,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     s->contentHash=hash;s->writeSeq=next_write_seq();s->dirty=false;++g_stat_uploads;
@@ -1261,51 +1400,209 @@ void copy_surface_impl(uint32_t srcAddr,uint32_t srcMip,uint32_t srcSlice,uint32
 void copy_surface(uint32_t src,uint32_t srcMip,uint32_t srcSlice,uint32_t dst,uint32_t dstMip,uint32_t dstSlice) {
     copy_surface_impl(src,srcMip,srcSlice,dst,dstMip,dstSlice);
 }
+// One cached surface against an invalidated range [addr, end): whether the range reaches the
+// surface's base bytes or one of its mip levels. Fills the surface's cached mip ranges as it goes.
+static bool invalidation_hits(Surface* s,uint32_t base,uint32_t addr,uint64_t end) {
+    if((base>=0xF4000000&&base<0xF6000000))return false;
+    // Already pending a fresh upload/check: another write cannot further
+    // invalidate it. Count only range checks that actually reset state.
+    if(!s->gpuWritten&&s->dirty&&s->lastCheckedFrame==~0ull)return false;
+    uint64_t bytes=std::max<uint64_t>(s->dataSize,uint64_t(s->pitch)*s->height*s->fmt.bytesPerBlock);
+    if (s->gpuWritten) bytes=std::max<uint64_t>(bytes,guest_info(s,0).surfSize);
+    bool baseHit=uint64_t(base)<end&&uint64_t(addr)<uint64_t(base)+bytes;
+    bool mipHit=false;
+    if(!baseHit&&s->mipAddr&&s->mips>1) {
+        // Validate all guest geometry before reading shared cached ranges.
+        // Base bytes stay dynamic: dataSize and pitch can change separately.
+        guest_level(s,0);
+        auto& layout=*s->guestLayout;
+        if(layout.mipRangesComplete) {
+            if(layout.mipRangeBegin<end&&uint64_t(addr)<layout.mipRangeEnd)
+                for(uint32_t level=1;level<s->mips&&!mipHit;++level) {
+                    const auto& range=layout.levels[level];
+                    mipHit=range.rangeBegin<end&&uint64_t(addr)<range.rangeEnd;
+                }
+        } else {
+            // Preserve the old early-hit loop while ranges are incomplete.
+            // A full traversal publishes the coarse interval atomically.
+            for(uint32_t level=1;level<s->mips&&!mipHit;++level) {
+                const auto& info=guest_info(s,level);
+                uint64_t mip=mip_base(s,level);
+                auto& range=layout.levels[level];
+                if(!range.rangeValid) {
+                    range.rangeBegin=mip;range.rangeEnd=mip+info.surfSize;
+                    range.rangeValid=true;++layout.mipRangesCached;
+                    layout.mipRangeBegin=std::min(layout.mipRangeBegin,range.rangeBegin);
+                    layout.mipRangeEnd=std::max(layout.mipRangeEnd,range.rangeEnd);
+                }
+                mipHit=mip<end&&uint64_t(addr)<mip+info.surfSize;
+            }
+            layout.mipRangesComplete=layout.mipRangesCached==s->mips-1;
+        }
+    }
+    return baseHit||mipHit;
+}
+// Every guest byte invalidation_hits can test for a surface: its base bytes at their largest (the
+// level-0 size before the first upload sets dataSize) and all mip levels. The geometry of a cached
+// surface never changes after find_or_create_surface made it, so the footprint stays valid while the
+// surface set is the same. Anything unexpected gives the whole address space (always checked).
+static void invalidation_footprint(Surface* s,uint32_t base,uint64_t& lo,uint64_t& hi) {
+    lo=0;hi=~uint64_t{0};
+    try {
+        uint64_t bytes=std::max<uint64_t>(s->dataSize,uint64_t(s->pitch)*s->height*s->fmt.bytesPerBlock);
+        bytes=std::max<uint64_t>(bytes,guest_info(s,0).surfSize);
+        uint64_t l=base,h=uint64_t(base)+bytes;
+        if(s->mipAddr&&s->mips>1)
+            for(uint32_t level=1;level<s->mips;++level) {
+                const uint64_t mip=mip_base(s,level);
+                l=std::min(l,mip);h=std::max(h,mip+guest_info(s,level).surfSize);
+            }
+        lo=l;hi=h;
+    } catch(...) {}
+}
+// An explicit CPU + texture flush transfers only the announced guest bytes.
+// A texture barrier alone never discards a GPU producer. Preserve neighbouring
+// pixels in the device image, even for subrectangles in tiled memory.
+static void cpu_texture_update(Surface* s,uint64_t begin,uint64_t end) {
+    if(s->mips!=1 || !s->image || s->fmt.compressed)return;
+    auto info=guest_info(s,0);
+    if(s->pitch)info.pitch=s->pitch;
+    const auto tm=static_cast<Latte::E_HWTILEMODE>(info.hwTileMode);
+    const uint32_t bytes=s->fmt.bytesPerBlock;
+    if(!bytes)return;
+    const uint64_t length=linear_tile_mode(tm)?
+        ((uint64_t(s->slices-1)*info.height+s->height-1)*info.pitch+s->width)*bytes:info.surfSize;
+    if(!length || uint64_t(s->addr)+length>0x100000000ull)return;
+    if(begin<=s->addr && end>=uint64_t(s->addr)+length) {
+        s->gpuWritten=false;
+        s->lastCheckedFrame=~0ull;
+        s->dirty=true;
+        ++g_stat_invalidated_surfaces;
+        return;
+    }
+    // Only byte-identical colour formats can merge part of a texel without
+    // encoding the host depth/converted format back to the guest layout.
+    if(s->imageType!=VK_IMAGE_TYPE_2D || s->fmt.depth || s->fmt.convert!=Convert::NONE ||
+       s->fmt.hostBytesPerBlock!=bytes || begin>=uint64_t(s->addr)+length)return;
+    // An older linear/sRGB alias must not become the most recent writer
+    // while still holding stale neighbouring pixels.
+    adopt_newer_alias(s);
+    end_encoder();
+    std::vector<uint8_t> data;
+    std::vector<VkBufferImageCopy> copies;
+    const auto limit=[&](uint32_t x,uint32_t src,uint32_t dst) {return uint32_t(uint64_t(x)*dst/src);};
+    // Coalesce adjacent pixels into one transfer per run. Read back only
+    // when the caller overwrote fewer than all the channels of a pixel.
+    for(uint32_t z=0;z<s->arrayLayers;++z) {
+        std::vector<uint8_t> old;
+        LatteAddrLib::CachedSurfaceAddrInfo ci{};
+        if(Latte::TM_IsMacroTiled(tm))
+            LatteAddrLib::SetupCachedSurfaceAddrInfo(&ci,z,0,bytes*8,info.pitch,info.height,s->slices,
+                                                    1,tm,false,(s->swizzle>>8)&1,(s->swizzle>>9)&3);
+        for(uint32_t y=0;y<s->height;++y) {
+            uint32_t y0=limit(y,s->height,s->extent.height), y1=limit(y+1,s->height,s->extent.height);
+            if(y1==y0)continue;
+            uint32_t first=0, last=s->width;
+            if(linear_tile_mode(tm)) {
+                // A small linear flush often touches a single row in a large target.
+                const uint64_t row=uint64_t(s->addr)+(uint64_t(z)*info.height+y)*info.pitch*bytes;
+                if(row>=end || row+uint64_t(s->width)*bytes<=begin)continue;
+                if(begin>row)first=uint32_t((begin-row)/bytes);
+                last=uint32_t(std::min<uint64_t>(last,(end-row+bytes-1)/bytes));
+            }
+            std::vector<uint8_t> run;
+            uint32_t start=0;
+            auto finish=[&]() {
+                if(run.empty())return;
+                while(data.size()%4 || data.size()%bytes)data.push_back(0);
+                VkBufferImageCopy c{};
+                c.bufferOffset=data.size();
+                c.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,z,1};
+                c.imageOffset={int32_t(start),int32_t(y0),0};
+                c.imageExtent={uint32_t(run.size()/bytes),y1-y0,1};
+                copies.push_back(c);
+                for(auto row=y0;row<y1;++row)data.insert(data.end(),run.begin(),run.end());
+                run.clear();
+            };
+            for(uint32_t x=first;x<last;++x) {
+                const uint64_t pos=uint64_t(s->addr)+element_offset(info,tm,x,y,z,bytes*8,s->swizzle,&ci,false);
+                if(pos>=end || pos+bytes<=begin || pos+bytes>0x100000000ull) {finish();continue;}
+                auto* pixel=mem::ptr(uint32_t(pos));
+                if(begin>pos || end<pos+bytes) {
+                    if(old.empty())old=read_guest_texels(s,z,s->width,s->height);
+                    auto* merged=old.data()+(size_t(y)*s->width+x)*bytes;
+                    auto lo=std::max(begin,pos)-pos, hi=std::min(end,pos+bytes)-pos;
+                    memcpy(merged+lo,pixel+lo,hi-lo);
+                    pixel=merged;
+                }
+                auto x0=limit(x,s->width,s->extent.width),x1=limit(x+1,s->width,s->extent.width);
+                if(run.empty())start=x0;
+                for(auto col=x0;col<x1;++col)run.insert(run.end(),pixel,pixel+bytes);
+            }
+            finish();
+        }
+    }
+    if(copies.empty())return;
+    transition_image(s,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+    upload_pixels(s,data,copies);
+    transition_image(s,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    mark_gpu_written(s);
+    ++g_stat_invalidated_surfaces;
+}
+
 void invalidate(uint32_t flags,uint32_t addr,uint32_t size) {
     buffer_cache_guest_invalidate(flags,addr,size);
-    ++g_stat_invalidates;if(!(flags&2)||size>=0x10000000)return;
-    uint64_t end=uint64_t(addr)+size;
-    for(auto& [base,s]:R.surfaces) {
-        if(s->gpuWritten||(base>=0xF4000000&&base<0xF6000000))continue;
-        // Already pending a fresh upload/check: another write cannot further
-        // invalidate it. Count only range checks that actually reset state.
-        if(s->dirty&&s->lastCheckedFrame==~0ull)continue;
-        uint64_t bytes=std::max<uint64_t>(s->dataSize,uint64_t(s->pitch)*s->height*s->fmt.bytesPerBlock);
-        bool baseHit=uint64_t(base)<end&&uint64_t(addr)<uint64_t(base)+bytes;
-        bool mipHit=false;
-        if(!baseHit&&s->mipAddr&&s->mips>1) {
-            // Validate all guest geometry before reading shared cached ranges.
-            // Base bytes stay dynamic: dataSize and pitch can change separately.
-            guest_level(s.get(),0);
-            auto& layout=*s->guestLayout;
-            if(layout.mipRangesComplete) {
-                if(layout.mipRangeBegin<end&&uint64_t(addr)<layout.mipRangeEnd)
-                    for(uint32_t level=1;level<s->mips&&!mipHit;++level) {
-                        const auto& range=layout.levels[level];
-                        mipHit=range.rangeBegin<end&&uint64_t(addr)<range.rangeEnd;
-                    }
-            } else {
-                // Preserve the old early-hit loop while ranges are incomplete.
-                // A full traversal publishes the coarse interval atomically.
-                for(uint32_t level=1;level<s->mips&&!mipHit;++level) {
-                    const auto& info=guest_info(s.get(),level);
-                    uint64_t mip=mip_base(s.get(),level);
-                    auto& range=layout.levels[level];
-                    if(!range.rangeValid) {
-                        range.rangeBegin=mip;range.rangeEnd=mip+info.surfSize;
-                        range.rangeValid=true;++layout.mipRangesCached;
-                        layout.mipRangeBegin=std::min(layout.mipRangeBegin,range.rangeBegin);
-                        layout.mipRangeEnd=std::max(layout.mipRangeEnd,range.rangeEnd);
-                    }
-                    mipHit=mip<end&&uint64_t(addr)<mip+info.surfSize;
-                }
-                layout.mipRangesComplete=layout.mipRangesCached==s->mips-1;
-            }
+    ++g_stat_invalidates;
+    if(!(flags&2)||!size||size>=0x10000000)return;
+    const uint64_t end=uint64_t(addr)+size;
+    const bool cpu=flags&0x40;
+    auto hit=[&](Surface* s) {
+        return (!s->gpuWritten || cpu) && invalidation_hits(s,s->addr,addr,end);
+    };
+    auto visit=[&](Surface* s) {
+        if(!hit(s))return;
+        if(s->gpuWritten) {
+            cpu_texture_update(s,addr,end);
+            return;
         }
-        if(baseHit||mipHit) {s->dirty=true;s->lastCheckedFrame=~0ull;++g_stat_invalidated_surfaces;}
+        s->dirty=true;
+        s->lastCheckedFrame=~0ull;
+        ++g_stat_invalidated_surfaces;
+    };
+    static const bool indexed=[] {
+        auto e=getenv("WWHD_VK_INVALIDATE_INDEX");
+        return !e||strcmp(e,"0")!=0;
+    }();
+    if(!indexed) {
+        for(auto& [base,s]:R.surfaces)visit(s.get());
+        return;
     }
+    if(footprintIndex.size()+pendingSurfaces.size()!=R.surfaces.size() ||
+       pendingSurfaces.size()>=std::max<size_t>(16,footprintIndex.size()/16)) {
+        std::vector<SurfaceIndex::Entry> entries;
+        entries.reserve(R.surfaces.size());
+        for(auto& [base,s]:R.surfaces) {
+            uint64_t lo,hi;
+            invalidation_footprint(s.get(),base,lo,hi);
+            entries.push_back({lo,hi,s.get()});
+        }
+        footprintIndex.build(std::move(entries));
+        pendingSurfaces.clear();
+    }
+    static const bool verify=getenv("WWHD_VK_INVALIDATE_VERIFY")!=nullptr;
+    if(verify) {
+        std::vector<Surface*> found=pendingSurfaces;
+        footprintIndex.query(addr,end,[&](Surface* s){found.push_back(s);});
+        for(auto& [base,s]:R.surfaces) {
+            if(hit(s.get())&&std::find(found.begin(),found.end(),s.get())==found.end())
+                throw std::runtime_error("texture invalidation index missed a guest write");
+        }
+    }
+    footprintIndex.query(addr,end,visit);
+    for(auto* s:pendingSurfaces)visit(s);
 }
 void ss_reset_surfaces() {
+    reset_footprints();
     for(auto& [addr,s]:R.surfaces){s->guestLayout.reset();s->dirty=true;s->lastCheckedFrame=~0ull;}
 }
 } // namespace gfxvk

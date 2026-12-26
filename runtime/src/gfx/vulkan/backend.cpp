@@ -4,6 +4,7 @@
 #if defined(__APPLE__) && !defined(WWHD_SDL_HOST)
 #define VK_USE_PLATFORM_METAL_EXT  // VK_EXT_metal_surface: AppKit views' CAMetalLayers
 #endif
+#include "validation_diagnostics.h"
 #include "backend.h"
 #include "buffer_cache.h"
 #include "render_prof.h"
@@ -1432,6 +1433,7 @@ void swap() {
   set_present_plan(nullptr);
   std::atomic_ref<uint64_t>(R.frame).fetch_add(1);
   R.completed = R.frame;
+  texture_budget_step();
   buffer_cache_end_frame();
   report_gpu_timestamps();
   perf_hint::frame_done();
@@ -1506,6 +1508,9 @@ void swap() {
           (unsigned long long)ss.diskHits,(unsigned long long)ss.spirvReuseHits,(unsigned long long)ss.spirvCompiles,ss.spirvCompileNs/1e6,
           ss.decompileNs/1e6,(unsigned long long)ss.diskLoads,ss.diskLoadNs/1e6,
           (unsigned long long)ss.diskSaves,ss.diskSaveNs/1e6,ss.diskSavedBytes/double(1<<20),ss.diskSnapshotNs/1e6);
+      if (R.streamWaits)
+        LOG("[vulkan stream-out] %llu submissions, %.2f MiB, %.2f ms total synchronous flush",
+            (unsigned long long)R.streamWaits, R.streamBytes/1048576.0, R.streamWaitNs/1e6);
       LOG("[vulkan pipelines] creates %llu total %.1f ms",
           (unsigned long long)R.pipelineCreates,R.pipelineCreateNs/1e6);
       {
@@ -1645,12 +1650,18 @@ void swap() {
 void set_tv_format(uint32_t format, bool tv) {
   (tv ? R.tv : R.drc).srgb = (format & 0x400) != 0;
 }
+static std::atomic<uint32_t> validationErrors{};
+uint32_t validation_error_count() { return validationErrors.load(); }
 static VKAPI_ATTR VkBool32 VKAPI_CALL debug_message(
     VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT,
     const VkDebugUtilsMessengerCallbackDataEXT *data, void *) {
-  fprintf(stderr, "[vulkan validation %s] %s\n",
-          severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT ? "error" : "warning",
-          data->pMessage);
+  const bool error = (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0;
+  if (error) ++validationErrors;
+  static ValidationDiagnostics diagnostics;
+  diagnostics.record(data->pMessage, [error](std::string_view line) {
+    fprintf(stderr, "[vulkan validation %s] %.*s\n", error ? "error" : "warning",
+            int(line.size()), line.data());
+  });
   return VK_FALSE;
 }
 // Test aids for the paths of older drivers (docs/vulkan.md): WWHD_VK_FORCE_API=1.2 treats every GPU as
@@ -1848,8 +1859,8 @@ static void init_device(std::vector<const char *> extensions,
     auto create = (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(
         R.instance, "vkCreateDebugUtilsMessengerEXT");
     VkDebugUtilsMessengerEXT messenger;
-    if (create)
-      vk_check(create(R.instance, &debug, nullptr, &messenger),
+    if (!create) throw std::runtime_error("validation requested but debug messenger unavailable");
+    vk_check(create(R.instance, &debug, nullptr, &messenger),
                "create validation messenger");
   }
   create_surfaces();

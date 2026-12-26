@@ -26,6 +26,7 @@ extern "C" void imp_gx2_GX2RCreateSurfaceUserMemory(Cpu*);
 extern "C" void imp_gx2_GX2SetColorBuffer(Cpu*);
 extern "C" void imp_gx2_GX2CopyColorBufferToScanBuffer(Cpu*);
 
+namespace gx2 { bool swap_backpressure_test(); }
 namespace gfxvk {
 extern uint64_t g_stat_full_checks, g_stat_uploads;
 void request_tv_dump(const std::string&,int);
@@ -396,18 +397,37 @@ void volume_target_check() {
  require(other&&other!=s&&other->imageType==VK_IMAGE_TYPE_2D,"a 2D sampled view got the rendered volume");
  fprintf(stderr,"[renderer smoke] volume render target slice, clear isolation and 3D sampling passed\n");
 }
-void triangle(Surface& s) {
+// Exercise texture selection through the actual fragment shader, not just view handles.
+uint8_t triangle(Surface& s,Surface* tex=nullptr,const uint32_t* words=nullptr) {
  struct Resources {
   VkShaderModule vs=VK_NULL_HANDLE,ps=VK_NULL_HANDLE;VkPipelineLayout layout=VK_NULL_HANDLE;VkPipeline pipeline=VK_NULL_HANDLE;
-  ~Resources(){if(pipeline)vkDestroyPipeline(R.device,pipeline,nullptr);if(layout)vkDestroyPipelineLayout(R.device,layout,nullptr);if(vs)vkDestroyShaderModule(R.device,vs,nullptr);if(ps)vkDestroyShaderModule(R.device,ps,nullptr);}
+  VkDescriptorSetLayout dsl{}; VkSampler sampler{};
+  ~Resources(){if(sampler)vkDestroySampler(R.device,sampler,nullptr);if(dsl)vkDestroyDescriptorSetLayout(R.device,dsl,nullptr);if(pipeline)vkDestroyPipeline(R.device,pipeline,nullptr);if(layout)vkDestroyPipelineLayout(R.device,layout,nullptr);if(vs)vkDestroyShaderModule(R.device,vs,nullptr);if(ps)vkDestroyShaderModule(R.device,ps,nullptr);}
  } objects;
  auto module=[&](const char* glsl,bool vertex,VkShaderModule& result) {
   std::string error;auto words=vk::compile_glsl(glsl,vertex,&error);if(words.empty())throw std::runtime_error("smoke GLSL compilation: "+error);
   VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=words.size()*4;ci.pCode=words.data();vk_check(vkCreateShaderModule(R.device,&ci,nullptr,&result),"smoke shader module");
  };
  module("#version 450\nvoid main(){vec2 p[3]=vec2[3](vec2(-0.8,-0.8),vec2(0.8,-0.8),vec2(0,0.8));gl_Position=vec4(p[gl_VertexIndex],0,1);}",true,objects.vs);
- module("#version 450\nlayout(location=0) out vec4 color;void main(){color=vec4(1,0,0,1);}",false,objects.ps);
- VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};vk_check(vkCreatePipelineLayout(R.device,&layout,nullptr,&objects.layout),"smoke pipeline layout");
+ module(tex ? "#version 450\nlayout(set=0,binding=0) uniform sampler2DArray tex;layout(location=0) out vec4 color;void main(){color=texelFetch(tex,ivec3(0),0);}" : "#version 450\nlayout(location=0) out vec4 color;void main(){color=vec4(1,0,0,1);}",false,objects.ps);
+ VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+ VkDescriptorSet set{};
+ if(tex){
+ VkDescriptorSetLayoutBinding binding{0,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr};
+ VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};sl.bindingCount=1;sl.pBindings=&binding;
+ vk_check(vkCreateDescriptorSetLayout(R.device,&sl,nullptr,&objects.dsl),"new layout");
+ VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};si.maxLod=1;
+vk_check(vkCreateSampler(R.device,&si,nullptr,&objects.sampler),"sampler");
+ transition_image(tex,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT);
+ auto view=sampled_texture_view(tex,words);
+ VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};ai.descriptorPool=R.descriptorPool;ai.descriptorSetCount=1;ai.pSetLayouts=&objects.dsl;
+ vk_check(vkAllocateDescriptorSets(R.device,&ai,&set),"allocate");
+ VkDescriptorImageInfo image{objects.sampler,view,tex->layout};
+ VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};write.dstSet=set;write.descriptorCount=1;write.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;write.pImageInfo=&image;
+ vkUpdateDescriptorSets(R.device,1,&write,0,nullptr);
+  layout.setLayoutCount=1;layout.pSetLayouts=&objects.dsl;
+ }
+ vk_check(vkCreatePipelineLayout(R.device,&layout,nullptr,&objects.layout),"smoke pipeline layout");
  VkPipelineShaderStageCreateInfo stages[2]{};
  for(auto& stage:stages){stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;stage.pName="main";}
  stages[0].stage=VK_SHADER_STAGE_VERTEX_BIT;stages[0].module=objects.vs;stages[1].stage=VK_SHADER_STAGE_FRAGMENT_BIT;stages[1].module=objects.ps;
@@ -427,14 +447,18 @@ void triangle(Surface& s) {
  transition_image(&s,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
  VkRenderingAttachmentInfo target{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};target.imageView=layer_view(&s,0);target.imageLayout=s.layout;target.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;target.storeOp=VK_ATTACHMENT_STORE_OP_STORE;target.clearValue.color.float32[3]=1;
  VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};ri.renderArea=scissor;ri.layerCount=1;ri.colorAttachmentCount=1;ri.pColorAttachments=&target;
- auto cmd=command_buffer();vkCmdBeginRendering(cmd,&ri);R.rendering=true;vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,objects.pipeline);vkCmdDraw(cmd,3,1,0,0);end_encoder();mark_gpu_written(&s);flush();
+ auto cmd=command_buffer();vkCmdBeginRendering(cmd,&ri);R.rendering=true;vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,objects.pipeline);
+ if(tex)vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,objects.layout,0,1,&set,0,nullptr);
+ vkCmdDraw(cmd,3,1,0,0);end_encoder();mark_gpu_written(&s);flush();
  auto pixels=read_image(s,VK_IMAGE_ASPECT_COLOR_BIT,4);
  size_t center=(size_t(s.extent.height/2)*s.extent.width+s.extent.width/2)*4;
+ if(tex)return pixels[center];
  require(pixels[center]==255&&pixels[center+1]==0&&pixels[center+2]==0&&pixels[center+3]==255,"triangle center pixel differs");
  require(pixels[0]==0&&pixels[1]==0&&pixels[2]==0&&pixels[3]==255,"triangle background pixel differs");
  size_t red=0;for(size_t i=0;i<pixels.size();i+=4)if(pixels[i]==255)++red;
  require(red>size_t(s.extent.width)*s.extent.height/5&&red<size_t(s.extent.width)*s.extent.height/2,"triangle rasterized area differs");
  fprintf(stderr,"[renderer smoke] generated GLSL triangle/readback passed (%zu red pixels)\n",red);
+ return pixels[center];
 }
 void vertex_window_check(Surface& s) {
  struct Resources {
@@ -609,11 +633,20 @@ void dynamic_uniform_check(Surface& s) {
 int renderer_smoke_test() {
  try {
   mem::init();
+  if (std::getenv("WWHD_SMOKE_SWAPS")) {
+      const bool ok=gx2::swap_backpressure_test() && !validation_error_count();
+      fprintf(stderr,"[swap smoke] %s\n",ok?"PASS":"FAIL");
+      fflush(stderr);
+      // The normal render worker is detached and lives until process exit.
+      std::_Exit(ok?0:1);
+  }
   if (std::getenv("WWHD_SMOKE_SCAN_DUMPS")) { scan_dump_check(); return 0; }
   user_surface_check();
   compact_fetch_layout_check();
   upload_arena_check();asynchronous_submission_check();buffer_cache_check();set_res_scale(1);latch_res_scale();
   {
+   stream_seed_smoke_test();
+   sampler_smoke_test();
    for (int kind=0;kind<3;++kind) {
      auto& fallback=zero_texture(1,kind==1,kind==2);
      auto bytes=read_image(fallback,fallback.aspect,4);
@@ -642,6 +675,22 @@ int renderer_smoke_test() {
            "RGBA8 linear and sRGB sampling views alias");
    for(uint32_t mip=0;mip<2;++mip)for(uint32_t layer=0;layer<2;++layer)rgba_is(read_image(upload.s,VK_IMAGE_ASPECT_COLOR_BIT,4,mip,layer),rgba,"guest mip/layer upload differs");
    fprintf(stderr,"[renderer smoke] guest upload, two mips and two layers passed\n");
+   {
+    Image data(16,16,0x1a,false,2,2), dest(32,32,0x1a);
+    auto& src=data.s;
+    transition_image(&src,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+    for(unsigned l=0;l<2;l++)for(unsigned m=0;m<2;m++){
+        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT,m,1,l,1};
+        VkClearColorValue cv{};cv.float32[0]=(10.f+40.f*m+100.f*l)/255.f;cv.float32[3]=1;
+        vkCmdClearColorImage(command_buffer(),src.image,src.layout,&cv,1,&range);
+    }
+    for(unsigned l=0;l<2;l++)for(unsigned m=0;m<2;m++){
+        uint32_t words[7]={5,0x1au<<26,0,0,(m<<28)|(1u<<19)|(2u<<22)|(3u<<25),1u|(l<<4)|(1u<<17),0};
+        auto red=triangle(dest.s,&src,words);
+        fprintf(stderr,"[range] baseMip=%u baseLayer=%u expected=%u sampled=%u\n",m,l,10+40*m+100*l,red);
+        require(red==10+40*m+100*l,"subresource mismatch");
+    }
+   }
    // Use the public surface cache so the public invalidation path sees this fixture.
    SurfaceDesc cacheDesc;
    cacheDesc.addr=upload.s.addr;cacheDesc.mipAddr=upload.s.mipAddr;
@@ -666,6 +715,99 @@ int renderer_smoke_test() {
    for(uint32_t layer=0;layer<2;++layer) {
     rgba_is(read_image(*cached,VK_IMAGE_ASPECT_COLOR_BIT,4,0,layer),rgba,"mip invalidation changed the base image");
     rgba_is(read_image(*cached,VK_IMAGE_ASPECT_COLOR_BIT,4,1,layer),changedMip,"invalidated mip guest upload differs");
+   }
+   {
+    auto relocated = cacheDesc;
+    relocated.mipAddr=mem::host_alloc(65536,256);
+    memset(mem::ptr(relocated.mipAddr),203,65536);
+    ++R.frame;
+    invalidate(2,relocated.mipAddr,65536);
+    auto* moved=find_or_create_surface(relocated,false);
+    upload_surface(moved);
+    const uint8_t fresh[4]={203,203,203,203};
+    rgba_is(read_image(*moved,VK_IMAGE_ASPECT_COLOR_BIT,4,1,0),fresh,"old mip address reused");
+    SurfaceDesc d{};
+    d.addr=mem::host_alloc(65536,256); d.width=d.pitch=16; d.height=1; d.format=0x1a; d.dim=1;
+    auto* two=find_or_create_surface(d,false);
+    d.dim=0;
+    auto* one=find_or_create_surface(d,false);
+    uint32_t words[7]={};
+    require(one!=two && sampled_texture_view(one,words),"1D backing image alias");
+    d.dim=1; d.height=16; d.addr=mem::host_alloc(65536,256);
+    memset(mem::ptr(d.addr),31,65536);
+    auto* rt=find_or_create_surface(d,true);
+    const float green[4]={0,1,0,1}; const uint8_t greenBytes[4]={0,255,0,255};
+    clear_image(*rt,green); flush();
+    invalidate(2,d.addr,65536);
+    upload_surface(rt);
+    rgba_is(read_image(*rt,VK_IMAGE_ASPECT_COLOR_BIT,4),greenBytes,"GPU-only texture invalidation lost pixels");
+    memset(mem::ptr(d.addr)+20,72,4);
+    invalidate(0x42,d.addr+20,4);
+    upload_surface(rt);
+    auto mixed=read_image(*rt,VK_IMAGE_ASPECT_COLOR_BIT,4);
+    require(mixed[20]==72 && mixed[23]==72 && !memcmp(&mixed[16],greenBytes,4) &&
+            !memcmp(&mixed[24],greenBytes,4),"partial CPU update overwrote GPU neighbours");
+    mem::ptr(d.addr)[25]=87;
+    invalidate(0x42,d.addr+25,1);
+    mixed=read_image(*rt,VK_IMAGE_ASPECT_COLOR_BIT,4);
+    require(mixed[24]==0 && mixed[25]==87 && mixed[26]==0 && mixed[27]==255 && mixed[23]==72,
+            "partial CPU byte update lost other GPU channels");
+    auto aliasDesc=d;
+    aliasDesc.format=0x41a;
+    auto* alias=find_or_create_surface(aliasDesc,true);
+    const float blue[4]={0,0,1,1};
+    clear_image(*alias,blue);
+    memset(mem::ptr(d.addr)+48,91,4);
+    invalidate(0x42,d.addr+48,4);
+    for(auto* image:{rt,alias}) {
+        auto bytes=read_image(*image,VK_IMAGE_ASPECT_COLOR_BIT,4);
+        require(bytes[46]==255 && bytes[45]==0 && bytes[48]==91 && bytes[51]==91 &&
+                bytes[54]==255,"CPU merge resurrected a stale linear/sRGB alias");
+    }
+    auto fixture=d;
+    std::vector<Surface*> entries;
+    for(int i=0;i<32;++i) {
+        fixture.addr=mem::host_alloc(4096,256);
+        auto* entry=find_or_create_surface(fixture,false);
+        upload_surface(entry);
+        entries.push_back(entry);
+    }
+    invalidate(2,entries[11]->addr+12,4);
+    for(int i=0;i<32;++i)require(entries[i]->dirty==(i==11),"interval index invalidated the wrong image");
+    invalidate(2,moved->mipAddr+8,4);
+    require(moved->dirty,"indexed relocated mip was missed");
+    R.frame+=4;
+    find_or_create_surface(fixture,false);
+    require(trim_texture_cache(1,0,3)>0 && entries[0]->evicted && !entries[0]->image &&
+            entries.back()->image && rt->image && rt->gpuWritten,"texture budget evicted pinned or GPU data");
+    fixture.addr=entries[0]->addr;
+    memset(mem::ptr(fixture.addr),77,4096);
+    auto* restored=find_or_create_surface(fixture,false);
+    require(restored==entries[0] && restored->image && !restored->evicted,"texture restore lost cache identity");
+    upload_surface(restored);
+    const uint8_t recovered[4]={77,77,77,77};
+    rgba_is(read_image(*restored,VK_IMAGE_ASPECT_COLOR_BIT,4),recovered,"restored image used stale guest data");
+    ss_reset_surfaces();
+    upload_surface(restored);
+    invalidate(2,fixture.addr+24,4);
+    require(restored->dirty,"stale interval index after snapshot reset");
+    fprintf(stderr,"[renderer smoke] indexed invalidation, pinning, eviction and restore passed\n");
+    memset(mem::ptr(d.addr),189,65536);
+    ++R.frame; invalidate(0x42,d.addr,65536);
+    auto* cpu=find_or_create_surface(d,false); upload_surface(cpu);
+    const uint8_t replaced[4]={189,189,189,189};
+    rgba_is(read_image(*cpu,VK_IMAGE_ASPECT_COLOR_BIT,4),replaced,"CPU replacement hidden by GPU copy");
+    set_res_scale(3);latch_res_scale();
+    d.addr=mem::host_alloc(65536,256);d.width=d.pitch=64;d.height=36;
+    auto* large=find_or_create_surface(d,true);
+    require(large->extent.width==192,"expected a 3x render target");
+    clear_image(*large,green);
+    memset(mem::ptr(d.addr),189,65536);
+    invalidate(0x42,d.addr,65536);
+    upload_surface(large);
+    rgba_is(read_image(*large,VK_IMAGE_ASPECT_COLOR_BIT,4),replaced,"3x CPU upload covered only a corner");
+    set_res_scale(1);latch_res_scale();
+    fprintf(stderr,"[renderer smoke] relocated mips, dimensions and GPU/CPU ownership passed\n");
    }
    fprintf(stderr,"[renderer smoke] upload cache and interior mip invalidation/readback passed\n");
    {
@@ -746,7 +888,9 @@ int renderer_smoke_test() {
   }
   // Ensure deferred objects left by readback and stack-owned images are actually reclaimed.
   command_buffer();flush();require(R.garbageBuffers.empty()&&R.garbageImages.empty()&&R.garbageCacheRegions.empty(),"deferred Vulkan resources were not reclaimed");
+  require(vk::program_hash_smoke_test(),"guest program mutation or reset left a stale hash");
   save_pipeline_cache();
+  require(!validation_error_count(), "Vulkan validation reported errors");
   fprintf(stderr,"[renderer smoke] PASS: actual device upload/clear/blit/depth/triangle/present\n");return 0;
  }catch(const std::exception& e){fprintf(stderr,"[renderer smoke] FAIL: %s\n",e.what());try {command_buffer();flush();}catch(...){}return 1;}
 }

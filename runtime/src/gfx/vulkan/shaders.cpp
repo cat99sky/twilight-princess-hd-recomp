@@ -1,4 +1,7 @@
 // Real Latte microcode -> Cemu GLSL -> SPIR-V for the Vulkan backend.
+#include "runtime.h"
+#include "write_watch.h"
+#include "program_hash_cache.h"
 #include "shaders.h"
 #include "mods/cemu_pack.h"
 #include "mods/shader_interface.h"
@@ -37,8 +40,13 @@ using Latte::REGADDR;
 namespace {
 std::unordered_map<uint64_t, std::unique_ptr<Shader>> shaders;
 std::unordered_map<uint64_t, LatteFetchShader*> fetchShaders;
-struct ProgramHash { uint64_t hash = 0, frame = ~uint64_t{0}; };
-std::unordered_map<uint64_t, ProgramHash> programHashes;
+struct ProgramWatch {
+    static bool active() { return wwatch::active(); }
+    static uint64_t arm(uint32_t a, uint32_t n) { return wwatch::arm(a, n); }
+    static bool written_since(uint32_t a, uint32_t n, uint64_t stamp) { return wwatch::written_since(a, n, stamp); }
+    static uint64_t write_seq() { return wwatch::write_seq(); }
+};
+ProgramHashCache<ProgramWatch> programHashes;
 struct LastShader {
     const uint32_t* regs = nullptr;
     LatteFetchShader* fetch = nullptr;
@@ -187,13 +195,30 @@ void initialize_disk_cache() {
 }
 
 uint64_t program_hash(uint32_t address, uint32_t size, uint64_t frame) {
-    // Include size: the same address can refer to different program ranges.
-    auto& entry = programHashes[(uint64_t(address) << 32) | size];
-    if (frame == ~uint64_t{0} || entry.frame != frame) {
-        entry.hash = hash_bytes(ppc_ptr(address), size);
-        entry.frame = frame;
+    // Include size: the same address can refer to different program ranges. Hashed again on a new
+    // frame only if the program's pages were written (WWHD_VK_PROGRAM_HASH_WATCH=0: every frame).
+    static const bool watch = [] {
+        const char* e = std::getenv("WWHD_VK_PROGRAM_HASH_WATCH");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    static const bool verify = std::getenv("WWHD_VK_PROGRAM_HASH_VERIFY") != nullptr;
+    programHashes.watchEnabled = watch;
+    programHashes.verify = verify;
+    static const bool report = std::getenv("WWHD_VK_STATS") || std::getenv("WWHD_VK_CPU_ONLY_STATS");
+    static uint64_t reportedFrame = 0;
+    if (report && frame != ~uint64_t{0} && frame >= reportedFrame + 600) {
+        const auto& st = programHashes.stats;
+        if (reportedFrame)
+            ::log_msg("[vulkan program hash] %zu programs; lookups %llu, hashed %llu (every frame while written: %llu), "
+                      "unchanged by write watch %llu, same frame %llu; became dynamic %llu; verified %llu, mismatches %llu; hashed %.1f MiB, skipped %.1f MiB",
+                      programHashes.size(), (unsigned long long)st.lookups, (unsigned long long)st.hashes,
+                      (unsigned long long)st.dynamicHashes, (unsigned long long)st.watchedHits,
+                      (unsigned long long)st.frameHits, (unsigned long long)st.becameDynamic,
+                      (unsigned long long)st.verified, (unsigned long long)st.mismatches,
+                      st.hashedBytes / 1048576.0, st.skippedBytes / 1048576.0);
+        reportedFrame = frame;
     }
-    return entry.hash;
+    return programHashes.get(address, size, frame, [&] { return hash_bytes(ppc_ptr(address), size); });
 }
 // Shader keys (two levels, as Cemu's LatteShader.cpp base and auxiliary hashes, but exact about
 // what our GLSL path reads; docs/vulkan.md, "Shader keys"):
@@ -1052,6 +1077,21 @@ std::vector<uint8_t> pack_uniforms(const uint32_t* regs, const Shader& shader,
     std::vector<uint8_t> data;
     pack_uniforms_into(regs, shader, data, scaleX, scaleY);
     return data;
+}
+
+bool program_hash_smoke_test() {
+    const auto addr=mem::host_alloc(4096,4096);
+    auto* bytes=mem::ptr(addr);
+    memset(bytes,0x91,4096);
+    for(uint64_t frame=1;frame<=16;++frame) {
+        if(frame==5)bytes[257]^=0xff;
+        if(frame==9) {
+            bytes[4095]^=0xff;
+            reset_shader_memoization();
+        }
+        if(program_hash(addr,4096,frame)!=hash_bytes(bytes,4096))return false;
+    }
+    return !programHashes.stats.mismatches;
 }
 
 void reset_shader_memoization() {

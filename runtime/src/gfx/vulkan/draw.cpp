@@ -3,6 +3,7 @@
 #include "Cafe/HW/Latte/Core/LatteCachedFBO.h"
 #include "Cafe/HW/Latte/ISA/LatteReg.h"
 #include "Cafe/HW/Latte/ISA/RegDefines.h"
+#include "sampler_filtering.h"
 #include "backend.h"
 #include "buffer_cache.h"
 #include "render_prof.h"
@@ -1018,24 +1019,25 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
 struct SamplerMemo {
   VkDevice device = VK_NULL_HANDLE;
   std::array<uint32_t, 3> words{};
-  bool compare = false, integer = false, forceAniso = false;
+  bool compare = false, integer = false, forceAniso = false, nearest = false;
   VkSampler value = VK_NULL_HANDLE;
   bool matches(VkDevice nextDevice, const uint32_t* nextWords,
-               bool nextCompare, bool nextInteger, bool nextForceAniso) const {
+               bool nextCompare, bool nextInteger, bool nextForceAniso, bool nextNearest) const {
     return value && device == nextDevice && compare == nextCompare &&
-        integer == nextInteger && forceAniso == nextForceAniso &&
+        integer == nextInteger && forceAniso == nextForceAniso && nearest == nextNearest &&
         words[0] == nextWords[0] && words[1] == nextWords[1] && words[2] == nextWords[2];
   }
   void remember(VkDevice nextDevice, const uint32_t* nextWords,
-                bool nextCompare, bool nextInteger, bool nextForceAniso, VkSampler nextValue) {
+                bool nextCompare, bool nextInteger, bool nextForceAniso, bool nextNearest, VkSampler nextValue) {
     device = nextDevice;
     std::memcpy(words.data(), nextWords, sizeof(words));
-    compare = nextCompare; integer = nextInteger; forceAniso = nextForceAniso;
+    compare = nextCompare; integer = nextInteger; forceAniso = nextForceAniso; nearest = nextNearest;
     value = nextValue;
   }
 };
 SamplerMemo samplerMemo;
-VkSampler sampler(const uint32_t *words, bool compare, bool integer, bool allowAniso) {
+VkSampler sampler(const uint32_t *words, bool compare, bool integer, bool allowAniso, bool linearSupported) {
+  const bool nearestOnly = sampler_nearest_only(integer, compare, linearSupported);
   static const bool memo = [] {
     const char* e = std::getenv("WWHD_VK_SAMPLER_MEMO");
     return e && !std::strcmp(e, "1");
@@ -1043,19 +1045,20 @@ VkSampler sampler(const uint32_t *words, bool compare, bool integer, bool allowA
   const bool forceAniso = allowAniso && aniso_enabled();
   const bool stats = preparation_stats_enabled();
   if (stats) ++R.cpuPreparation.samplerRequests;
-  if (memo && samplerMemo.matches(R.device, words, compare, integer, forceAniso)) {
+  if (memo && samplerMemo.matches(R.device, words, compare, integer, forceAniso, nearestOnly)) {
     if (stats) ++R.cpuPreparation.samplerMemoHits;
     return samplerMemo.value;
   }
   if (stats) ++R.cpuPreparation.samplerMapLookups;
   auto remember = [&](VkSampler value) {
-    if (memo) samplerMemo.remember(R.device, words, compare, integer, forceAniso, value);
+    if (memo) samplerMemo.remember(R.device, words, compare, integer, forceAniso, nearestOnly, value);
     return value;
   };
   std::string key(reinterpret_cast<const char *>(words), 12);
   key.push_back(compare);
   key.push_back(integer);
   key.push_back(forceAniso);
+  key.push_back(nearestOnly);
   static std::unordered_map<std::string, VkSampler> cache;
   if (auto it = cache.find(key); it != cache.end())
     return remember(it->second);
@@ -1110,9 +1113,14 @@ VkSampler sampler(const uint32_t *words, bool compare, bool integer, bool allowA
     }
     ci.mipLodBias = 0;
   }
-  ci.minLod = w1.get_MIN_LOD() / 64.f;
-  ci.maxLod =
-      static_cast<uint32_t>(w.get_MIP_FILTER()) ? w1.get_MAX_LOD() / 64.f : 0;
+  // Cemu VulkanRendererCore: allow minification without choosing a smaller mip.
+  if (!uint32_t(w.get_MIP_FILTER())) {
+    ci.minLod = 0.0f;
+    ci.maxLod = 0.25f;
+  } else {
+    ci.minLod = w1.get_MIN_LOD() / 64.f;
+    ci.maxLod = std::max(ci.minLod, w1.get_MAX_LOD() / 64.f);
+  }
   ci.compareEnable = compare;
   ci.compareOp = VkCompareOp(w.get_DEPTH_COMPARE_FUNCTION());
   uint32_t anisotropy = w.get_MAX_ANISO_RATIO()
@@ -1134,6 +1142,7 @@ VkSampler sampler(const uint32_t *words, bool compare, bool integer, bool allowA
     ci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
     ci.borderColor = VkBorderColor(uint32_t(ci.borderColor) + 1);
   }
+  restrict_sampler_filtering(ci, nearestOnly);
   VkSampler s;
   vk_check(vkCreateSampler(R.device, &ci, nullptr, &s), "sampler");
   cache.emplace(std::move(key), s);
@@ -1560,6 +1569,22 @@ struct StreamOutCapture {
   // Storage is borrowed from the renderer until synchronous writeback.
 };
 
+// Slots are laid out in ascending order. Keep the unwritten guest channels,
+// clearing only clipped holes and padding instead of zeroing all output twice.
+void seed_stream_output(const StreamOutCapture& capture) {
+  auto* output = static_cast<uint8_t*>(capture.storage.mapped);
+  size_t cursor = 0;
+  for (const auto& span : capture.slots) {
+    if (!span.bytes) continue;
+    if (cursor < span.storageOffset)
+      memset(output + cursor, 0, span.storageOffset - cursor);
+    memcpy(output + span.storageOffset, mem::ptr(span.guest), span.bytes);
+    cursor = size_t(span.storageOffset) + span.bytes;
+  }
+  if (cursor < capture.storage.size)
+    memset(output + cursor, 0, capture.storage.size - cursor);
+}
+
 StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
                           VkDescriptorSetLayout layout, bool dynamicUniforms, float sx, float sy,
                           const std::array<Surface *, 8> &colors,
@@ -1727,7 +1752,7 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
       VkImageView view = VK_NULL_HANDLE;
       if (!supported)
         view = zero_texture(uint32_t(sh->dec->textureUnitDim[unit]), integer, compare).view;
-      info = {sampler(samplerWords, compare, integer, false), view,
+      info = {sampler(samplerWords, compare, integer, false, true), view,
               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
       continue;
     }
@@ -1751,7 +1776,7 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
                        VK_ACCESS_SHADER_READ_BIT);
     info = {sampler(samplerWords, sh->dec->textureUsesDepthCompare[unit],
                    s->fmt.kind != FormatInfo::FLOAT,
-                   !s->gpuWritten && s->mips > 1),
+                   !s->gpuWritten && s->mips > 1, s->linearFilter),
                              sampledView,
                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     if (drawId) {
@@ -1905,9 +1930,7 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
   end_encoder();
   capture.storage = stream_scratch(storageSize);
   auto* output = static_cast<uint8_t*>(capture.storage.mapped);
-  memset(output, 0, capture.storage.size);
-  for (const auto& span : capture.slots)
-    if (span.bytes) memcpy(output + span.storageOffset, mem::ptr(span.guest), span.bytes);
+  seed_stream_output(capture);
 
   auto stage = bind_stage(r, vs, p.sets[0], p.dynamicUniforms, 1, 1, colors, nullptr, nullptr, drawId, &capture);
   if (!stage.set) return "unbound-sampled-image";
@@ -1941,7 +1964,17 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
   readback.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
                        1, &readback, 0, nullptr, 0, nullptr);
+  // The guest may read these exports immediately. Keep the host barrier
+  // until guest readers can participate in a deferred readback protocol.
+  static const bool traceWait = getenv("WWHD_VK_STATS") != nullptr;
+  const auto started = traceWait ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   flush();
+  if (traceWait) {
+    ++R.streamWaits;
+    R.streamBytes += storageSize;
+    R.streamWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - started).count();
+  }
 
   static unsigned reports = 0;
   for (uint32_t slot = 0; slot < capture.slots.size(); ++slot) {
@@ -2023,6 +2056,31 @@ void trace_stream_out_vertex(uint64_t frame, uint64_t sequence, uint64_t drawId,
 } // namespace
 // The renderer serializes draws and flushes before reading guest exports.
 // Reuse only that completed storage, and expose only the active descriptor range.
+void stream_seed_smoke_test() {
+  const auto guest = mem::host_alloc(64, 256);
+  memset(mem::ptr(guest), 0x5a, 64);
+  StreamOutCapture capture;
+  capture.storage = stream_scratch(64);
+  memset(capture.storage.mapped, 0xff, 64);
+  capture.slots[0] = {guest, 12, 0, 0};
+  capture.slots[2] = {guest + 12, 16, 24, 0};
+  seed_stream_output(capture);
+  for (unsigned i = 0; i < 64; ++i) {
+    const auto expected = i < 12 || (i >= 24 && i < 40) ? 0x5a : 0;
+    if (static_cast<uint8_t*>(capture.storage.mapped)[i] != expected)
+      throw std::runtime_error("stream-out slot padding or guest bytes changed");
+  }
+}
+
+void sampler_smoke_test() {
+  uint32_t words[3] = {0, 64u | (128u << 10), 0};
+  sampler(words, false, false, false, true);
+  words[0] = (2u << 17) | (1u << 9);
+  words[1] = 128u | (64u << 10);
+  sampler(words, false, false, false, true);
+  sampler(words, false, false, false, false);
+}
+
 Buffer stream_scratch(VkDeviceSize bytes) {
   auto& scratch = R.streamScratch;
   if (scratch.size < bytes) {

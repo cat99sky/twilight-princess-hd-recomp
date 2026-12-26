@@ -23,7 +23,12 @@ struct Surface {
  VkImageType imageType=VK_IMAGE_TYPE_2D; VkImageViewType viewType=VK_IMAGE_VIEW_TYPE_2D;
  VkExtent3D extent{}; VkImageLayout layout=VK_IMAGE_LAYOUT_UNDEFINED; VkImageAspectFlags aspect=VK_IMAGE_ASPECT_COLOR_BIT; VkImageUsageFlags usage=0; VkImageCreateFlags createFlags=0;
  uint32_t arrayLayers=1; std::vector<VkImageView> layerViews;
- std::unordered_map<uint32_t,VkImageView> sampledViews;
+ // Low 17 bits hold format/view type and selectors. Higher bits identify the
+ // visible mip/layer interval. Bit 63 is reserved for depth-copy views.
+ std::unordered_map<uint64_t,VkImageView> sampledViews;
+ bool linearFilter=false;
+ uint64_t imageBytes=0, lastUsed=0;
+ bool evicted=false;
  uint32_t addr=0,mipAddr=0,width=0,height=0,slices=1,pitch=0,mips=1,format=0,dim=1,tileMode=0,swizzle=0;
  bool isDepth=false,gpuWritten=false,dirty=true;
  uint64_t writeSeq=0,contentHash=0,lastCheckedFrame=~0ull,sparseHash=0;
@@ -96,6 +101,7 @@ struct Renderer {
   uint64_t pipelineLookups=0,pipelineLastHits=0,pipelineLookasideHits=0,pipelineMapLookups=0;
   std::array<uint64_t,2> descriptorStageMatches{};
  } cpuPreparation;
+ uint64_t streamWaits=0,streamBytes=0,streamWaitNs=0;
  uint64_t pipelineCreates=0,pipelineCreateNs=0;
  std::array<Surface*,8> passColors{};
  std::array<uint32_t,8> passSlices{};
@@ -184,6 +190,11 @@ void request_tv_dump(const std::string&, int);
 void create_surface_image(Surface*,bool forRendering,VkExtent3D explicitExtent = {});
 void destroy_surface_image(Surface*);
 VkImageView layer_view(Surface*,uint32_t slice);
+void texture_budget_step();
+uint64_t trim_texture_cache(uint64_t budget, uint64_t idle, uint64_t pin);
+uint32_t validation_error_count();
+void stream_seed_smoke_test();
+void sampler_smoke_test();
 VkImageView sampled_texture_view(Surface*,const uint32_t* texWords);
 Surface* find_or_create_surface(const SurfaceDesc&,bool forRendering);
 bool requested_dump_frame(uint64_t frame);

@@ -4,6 +4,11 @@
 - **[Cemu](https://github.com/cemu-project/Cemu)**, whose documentation of the Wii U GPU and GX2 the original project follows.
 - **[zeldaret/tp](https://github.com/zeldaret/tp)**, the Twilight Princess decompilation: names and structures used throughout.
 
+## YWW Vulkan updates
+
+- [ZeldaWWHDRecomp v0.6.2](https://github.com/ZeldaWWHDRecomp/ZeldaWWHDRecomp/tree/0ba6a4bc62fd3ea931bd253b61f4296dc55ee391/runtime/src/gfx/vulkan) contributors, MPL-2.0. Imported interval_index.h, program_hash_cache.h, sampler_filtering.h, attachment_view_usage.h, validation_diagnostics.h and texture_budget.h with their tests (budget cases extracted from artistic_mips_test.cpp). Adapted the footprint checks and shader program write tracking to this renderer.
+- [Cemu Latte](https://github.com/cemu-project/Cemu/tree/c9f3f1b43562e819a393f1cc92ce877484aeb368/src/Cafe/HW/Latte) provided the behavioral reference for mip and layer ranges, image reuse and sampler LOD.
+
 ## How this was made
 
 Asad's additions on top of the original project were developed with AI assistance (Claude, by Anthropic). All bugs in those additions are ours, not the original authors'.

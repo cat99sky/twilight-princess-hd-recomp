@@ -79,8 +79,31 @@ void bind_pixel_shader_regs(uint32* regs, uint32 ps) {
 }
 
 void bind_geometry_shader_regs(uint32* regs, uint32 gs) {
-    (void)regs;
-    (void)gs;  // TODO: geometry shaders
+    // GX2GeometryShader, as in Cemu's GX2_shader_legacy.cpp. The copy
+    // program occupies VS while the original vertex program occupies ES.
+    auto program = [&](uint32 start, uint32 offset, uint32 rb) {
+        uint32 size = ld32(gs + offset);
+        uint32 addr = ld32(gs + offset + 4);
+        if (!addr) addr = rbuffer_addr(gs + rb, &size);
+        regs[start] = addr >> 8;
+        regs[start + 1] = size >> 3;
+    };
+    program(mmSQ_PGM_START_GS, 0x4C, 0xA0);
+    program(mmSQ_PGM_START_VS, 0x54, 0xB0);
+    regs[mmSQ_PGM_RESOURCES_GS] = ld32(gs);
+    regs[mmVGT_GS_OUT_PRIM_TYPE] = ld32(gs + 4);
+    regs[Latte::REGADDR::VGT_GS_MODE] = ld32(gs + 8);
+    regs[mmPA_CL_VS_OUT_CNTL] = ld32(gs + 12);
+    regs[mmSQ_PGM_RESOURCES_VS] = ld32(gs + 16);
+    regs[mmSQ_GS_VERT_ITEMSIZE] = ld32(gs + 20);
+    regs[mmSPI_VS_OUT_CONFIG] = ld32(gs + 24);
+    for (uint32 i = 0; i < std::min(ld32(gs + 28), 10u); ++i)
+        regs[mmSPI_VS_OUT_ID_0 + i] = ld32(gs + 32 + i * 4);
+    regs[mmVGT_STRMOUT_BUFFER_EN] = ld32(gs + 72);
+    regs[mmSQ_GSVS_RING_ITEMSIZE] = ld32(gs + 0x88) & 0x7FFF;
+    if (ld32(gs + 0x8C))
+        for (uint32 i = 0; i < 4; ++i)
+            regs[mmVGT_STRMOUT_VTX_STRIDE_0 + 4 * i] = ld32(gs + 0x90 + 4 * i) >> 2;
 }
 
 }  // namespace gx2

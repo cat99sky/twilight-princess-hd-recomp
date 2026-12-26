@@ -3,7 +3,12 @@
 //   /vol/code/...     -> <game>/code/...
 //   /vol/meta/...     -> <game>/meta/...
 //   /vol/save/...     -> <save dir>/...
+#include "../platform/host.h"
 #include "../platform/filesystem.h"
+#include <chrono>
+#ifndef _WIN32
+#include <fcntl.h>
+#endif
 
 #include <array>
 #include <cerrno>
@@ -39,6 +44,8 @@ struct OpenFile {
     FILE* f;
     std::string path;  // guest path
     std::string mode;
+    std::string pending, target;
+    bool failed = false, wrote = false, protect_nonempty = false;
 };
 struct OpenDir {
     DIR* d;
@@ -178,6 +185,85 @@ bool trace_fs() {
     return enabled;
 }
 
+// Publish one save file on successful close. Until then readers (and a
+// subsequent process after a crash) see only the previous committed version.
+static bool sync_save(FILE* f) {
+    if (fflush(f) || ferror(f)) return false;
+#ifdef _WIN32
+    return _commit(fileno(f)) == 0;
+#else
+    return fsync(fileno(f)) == 0;
+#endif
+}
+
+static bool finish_file(OpenFile& file, bool commit) {
+    const bool staged = !file.pending.empty();
+    bool ok = !file.failed;
+    if (staged && commit)
+        ok = ok && (!file.protect_nonempty || file.wrote) && sync_save(file.f);
+    if (fclose(file.f)) ok = false;
+    file.f = nullptr;
+    if (!staged) return ok;
+    if (!commit || !ok || !host::replace_file(file.pending, file.target)) {
+        std::remove(file.pending.c_str());
+        return false;
+    }
+#ifndef _WIN32
+    const auto parent = std::filesystem::path(file.target).parent_path();
+    int fd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return false;
+    const int result = fsync(fd);
+    ::close(fd);
+    return result == 0;
+#else
+    return true;
+#endif
+}
+
+// Caller holds g_fs_mutex. Never truncate the existing file on open.
+static int32_t prepare_file(OpenFile& file, const std::string& hp, const std::string& mode) {
+    if (mode.empty()) return FS_ACCESS_ERROR;
+    if (!file.path.starts_with("/vol/save/") || mode.find_first_of("wa+") == std::string::npos) {
+        file.f = fopen(hp.c_str(), mode.c_str());
+        return file.f ? FS_OK : FS_NOT_FOUND;
+    }
+    for (const auto& [_, other] : g_files)
+        if (other.target == hp) return FS_ACCESS_ERROR;
+    struct stat old{};
+    const bool exists = stat(hp.c_str(), &old) == 0;
+    if ((!exists && errno != ENOENT) || (exists && S_ISDIR(old.st_mode))) return FS_ACCESS_ERROR;
+    if (!exists && mode.front() == 'r') return FS_NOT_FOUND;
+    if (exists && mode.find('x') != std::string::npos) return FS_EXISTS;
+    file.target = hp;
+    file.protect_nonempty = exists && old.st_size > 0 && mode.front() == 'w';
+    const auto id = std::chrono::steady_clock::now().time_since_epoch().count();
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        file.pending = (std::filesystem::path(hp).parent_path() /
+            (".yww-save-" + std::to_string(id) + "-" + std::to_string(attempt))).string();
+        file.f = fopen(file.pending.c_str(), "w+bx");
+        if (file.f) break;
+        if (errno != EEXIST) return FS_ACCESS_ERROR;
+    }
+    if (!file.f) return FS_ACCESS_ERROR;
+    if (exists && mode.front() != 'w') {
+        FILE* src = fopen(hp.c_str(), "rb");
+        bool ok = src != nullptr;
+        if (src) {
+            unsigned char buf[16384];
+            while (size_t n = fread(buf, 1, sizeof(buf), src)) {
+                if (fwrite(buf, 1, n, file.f) != n) { ok = false; break; }
+            }
+            if (ferror(src)) ok = false;
+            if (fclose(src)) ok = false;
+        }
+        if (!ok || host::file_seek(file.f, 0, mode.front() == 'a' ? SEEK_END : SEEK_SET)) {
+            finish_file(file, false);
+            return FS_ACCESS_ERROR;
+        }
+    }
+    return FS_OK;
+}
+
 int32_t open_file(Cpu* c, const char* api, const std::string& gpath, const std::string& mode, uint32_t out_handle) {
     if (gpath.empty()) {
         if (trace_fs()) LOG("[fs] %s thread=%08X lr=%08X block=%08X empty resolved path result=%d",
@@ -188,17 +274,21 @@ int32_t open_file(Cpu* c, const char* api, const std::string& gpath, const std::
     if (mode.find_first_of("wa") != std::string::npos) make_parent_dirs(hp);
     std::string m = mode;
     if (m.find('b') == std::string::npos) m += "b";
-    FILE* f = fopen(hp.c_str(), m.c_str());
-    int error = f ? 0 : errno;
-    TRACE("[fs] open %s (%s) -> %s", gpath.c_str(), mode.c_str(), f ? "ok" : "not found");
     uint32_t handle = 0;
-    if (f) {
+    int32_t status;
+    int error;
+    {
         std::lock_guard<std::mutex> lk(g_fs_mutex);
-        handle = g_next_handle++;
-        g_files[handle] = {f, gpath, m};
-        st32(out_handle, handle);
+        OpenFile opened{nullptr, gpath, m, {}, {}};
+        status = prepare_file(opened, hp, m);
+        error = status == FS_OK ? 0 : errno;
+        if (status == FS_OK) {
+            handle = g_next_handle++;
+            g_files.emplace(handle, std::move(opened));
+            st32(out_handle, handle);
+        }
     }
-    int32_t status = f ? FS_OK : FS_NOT_FOUND;
+    TRACE("[fs] open %s (%s) -> %d", gpath.c_str(), mode.c_str(), status);
     if (trace_fs())
         LOG("[fs] %s thread=%08X lr=%08X block=%08X guest='%s' host='%s' mode='%s' handle=%08X result=%d errno=%d",
             api, threads::current_thread(), c->lr, arg(c, 1), gpath.c_str(), hp.c_str(), mode.c_str(), handle, status, error);
@@ -209,11 +299,6 @@ FILE* file_locked(uint32_t h) {
     auto it = g_files.find(h);
     return it == g_files.end() ? nullptr : it->second.f;
 }
-FILE* file(uint32_t h) {
-    std::lock_guard<std::mutex> lk(g_fs_mutex);
-    return file_locked(h);
-}
-
 int32_t stat_path(const std::string& gpath, uint32_t out) {
     struct stat st;
     if (stat(read_path(gpath).c_str(), &st) != 0) return FS_NOT_FOUND;
@@ -319,11 +404,10 @@ HLE(coreinit, FSReadFileWithPos) { ret(c, (uint32_t)read_request(c, "FSReadFileW
 static int32_t close_file(uint32_t handle) {
     std::lock_guard<std::mutex> lk(g_fs_mutex);
     auto it = g_files.find(handle);
-    if (it != g_files.end()) {
-        fclose(it->second.f);
-        g_files.erase(it);
-    }
-    return FS_OK;
+    if (it == g_files.end()) return FS_ACCESS_ERROR;
+    const bool ok = finish_file(it->second, true);
+    g_files.erase(it);
+    return ok ? FS_OK : FS_ACCESS_ERROR;
 }
 HLE(coreinit, FSCloseFile) { ret(c, close_file(arg(c, 2))); }
 
@@ -378,14 +462,20 @@ HLE(coreinit, FSGetErrorCodeForViewer) { ret(c, 0); }
 static int32_t write_request(Cpu* c, bool positioned) {
     uint32_t src = arg(c, 2), size = arg(c, 3), count = arg(c, 4);
     if (!size || !count) return 0;
-    if (!src || uint64_t(size) * count > (1ull << 32) - src) return FS_ACCESS_ERROR;
     BlockingScope b;
     std::lock_guard<std::mutex> lk(g_fs_mutex);
-    FILE* f = file_locked(arg(c, positioned ? 6 : 5));
-    if (!f) return FS_ACCESS_ERROR;
-    if (positioned && host::file_seek(f, arg(c, 5), SEEK_SET) != 0) return FS_ACCESS_ERROR;
+    auto it = g_files.find(arg(c, positioned ? 6 : 5));
+    if (it == g_files.end() || it->second.failed) return FS_ACCESS_ERROR;
+    auto& file = it->second;
+    auto fail = [&]() { file.failed = true; return FS_ACCESS_ERROR; };
+    if (!src || uint64_t(size) * count > (1ull << 32) - src) return fail();
+    FILE* f = file.f;
+    if (file.mode.front() == 'a') {
+        if (host::file_seek(f, 0, SEEK_END)) return fail();
+    } else if (positioned && host::file_seek(f, arg(c, 5), SEEK_SET)) return fail();
     const size_t written = fwrite(mem::ptr(src), size, count, f);
-    if (fflush(f) != 0 || (written == 0 && ferror(f))) return FS_ACCESS_ERROR;
+    if (written != count || fflush(f) || ferror(f)) return fail();
+    file.wrote = true;
     return static_cast<int32_t>(written);
 }
 
@@ -411,7 +501,8 @@ HLE(coreinit, FSGetStat) {
 }
 
 HLE(coreinit, FSGetStatFile) {
-    FILE* f = file(arg(c, 2));
+    std::lock_guard<std::mutex> lk(g_fs_mutex);
+    FILE* f = file_locked(arg(c, 2));
     struct stat st;
     if (!f || fstat(fileno(f), &st) != 0) { ret(c, FS_NOT_FOUND); return; }
     fill_stat(arg(c, 3), st);
@@ -438,7 +529,7 @@ HLE(coreinit, FSReadDir) {
     if (it == g_dirs.end()) { ret(c, FS_NOT_DIR); return; }
     struct dirent* de;
     while ((de = readdir(it->second.d))) {
-        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        if (!strncmp(de->d_name, ".yww-save-", 10) || !strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
         struct stat st;
         auto path=it->second.path + "/" + de->d_name;
         auto replacement=mods::content::replacement(it->second.gpath + "/" + de->d_name);
@@ -476,7 +567,21 @@ HLE(nn_save, SAVEInitSaveDir) {
     make_parent_dirs(host_path(save_path(arg(c, 0), "x")));
     ret(c, 0);
 }
-HLE(nn_save, SAVEFlushQuota) { ret(c, 0); }
+static int32_t save_quota(uint32_t slot, bool rollback) {
+    std::lock_guard<std::mutex> lk(g_fs_mutex);
+    const auto prefix = save_path(slot, "") + "/";
+    int32_t status = FS_OK;
+    for (auto& [_, file] : g_files) {
+        if (file.pending.empty() || !file.path.starts_with(prefix)) continue;
+        if (rollback) file.failed = true;  // close will discard the entire staged write
+        else if (file.failed || !sync_save(file.f)) {
+            file.failed = true;
+            status = FS_ACCESS_ERROR;
+        }
+    }
+    return status;
+}
+HLE(nn_save, SAVEFlushQuota) { ret(c, save_quota(arg(c, 2), false)); }
 HLE(nn_save, SAVEOpenFile) {
     ret(c, open_file(c, "SAVEOpenFile", save_path(arg(c, 2), mem::read_cstr(arg(c, 3))), mem::read_cstr(arg(c, 4)), arg(c, 5)));
 }
@@ -484,10 +589,14 @@ HLE(nn_save, SAVEOpenFile) {
 HLE(nn_save, SAVERemove) {
     std::error_code ec;
     std::string hp = host_path(save_path(arg(c, 2), mem::read_cstr(arg(c, 3))));
+    std::lock_guard<std::mutex> lk(g_fs_mutex);
+    for (const auto& [_, file] : g_files) {
+        if (file.target == hp || file.target.starts_with(hp + "/")) { ret(c, FS_ACCESS_ERROR); return; }
+    }
     auto n = std::filesystem::remove_all(hp, ec);  // (uintmax_t)-1 on error
     ret(c, ec ? FS_ACCESS_ERROR : n > 0 ? FS_OK : FS_NOT_FOUND);
 }
-HLE(nn_save, SAVERollbackQuota) { ret(c, 0); }
+HLE(nn_save, SAVERollbackQuota) { ret(c, save_quota(arg(c, 2), true)); }
 HLE(nn_save, SAVEGetStat) { ret(c, stat_path(save_path(arg(c, 2), mem::read_cstr(arg(c, 3))), arg(c, 4))); }
 HLE(nn_save, SAVEOpenDir) {
     std::string gp = save_path(arg(c, 2), mem::read_cstr(arg(c, 3)));
@@ -500,6 +609,12 @@ HLE(nn_save, SAVEOpenDir) {
 #include <vector>
 
 #include "../savestate.h"
+bool fs_save_busy() {
+    std::lock_guard<std::mutex> lk(g_fs_mutex);
+    for (const auto& [_, file] : g_files) if (!file.pending.empty()) return true;
+    return false;
+}
+
 void fs_ss_save(ss::Writer& w) {
     std::lock_guard<std::mutex> lk(g_fs_mutex);
     w.u32(g_next_handle);
@@ -523,12 +638,20 @@ void fs_ss_save(ss::Writer& w) {
         w.str(g_dirs[h].gpath);
         w.u32(g_dirs[h].read);
     }
+    keys.clear();
+    for (const auto& [client, _] : g_client_cwds) keys.push_back(client);
+    std::sort(keys.begin(), keys.end());
+    w.u32((uint32_t)keys.size());
+    for (auto client : keys) {
+        w.u32(client);
+        w.str(g_client_cwds.at(client));
+    }
 }
 
 void fs_ss_load(ss::Reader& r) {
     std::lock_guard<std::mutex> lk(g_fs_mutex);
     uint32_t next = r.u32();
-    for (auto& [h, f] : g_files) fclose(f.f);
+    for (auto& [h, f] : g_files) finish_file(f, false);
     g_files.clear();
     for (auto& [h, d] : g_dirs) closedir(d.d);
     g_dirs.clear();
@@ -539,13 +662,17 @@ void fs_ss_load(ss::Reader& r) {
         uint64_t pos = r.u64();
         // reopening must not truncate or create: writers continue in update mode
         std::string m = mode.find_first_of("wa+") != std::string::npos ? "r+b" : "rb";
-        FILE* f = fopen(read_path(gp,m).c_str(), m.c_str());
-        if (!f) {
+        OpenFile reopened{nullptr, gp, m, {}, {}};
+        if (prepare_file(reopened, read_path(gp,m), m) != FS_OK) {
             LOG("[savestate] cannot reopen %s", gp.c_str());
             continue;
         }
-        host::file_seek(f,pos,SEEK_SET);
-        g_files[h] = {f, gp, mode};
+        if (host::file_seek(reopened.f,pos,SEEK_SET)) {
+            finish_file(reopened, false);
+            continue;
+        }
+        reopened.mode = mode;
+        g_files.emplace(h, std::move(reopened));
     }
     n = r.u32();
     for (uint32_t i = 0; i < n && r.ok; i++) {
@@ -558,10 +685,20 @@ void fs_ss_load(ss::Reader& r) {
         while (od.read < read) {
             struct dirent* de = readdir(d);
             if (!de) break;
-            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            if (!strncmp(de->d_name, ".yww-save-", 10) || !strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
             od.read++;
         }
         g_dirs[h] = od;
+    }
+    g_client_cwds.clear();
+    // Older file sections end after directory handles. Missing clients default to /vol/content.
+    if (r.ok && !r.at_end()) {
+        const auto count = r.u32();
+        for (uint32_t i = 0; i < count && r.ok; ++i) {
+            const auto client = r.u32();
+            auto cwd = r.str();
+            if (r.ok) g_client_cwds.emplace(client, std::move(cwd));
+        }
     }
     g_next_handle = std::max(g_next_handle, next);
 }

@@ -58,6 +58,11 @@ using clock = std::chrono::steady_clock;
 double now_s() { return std::chrono::duration<double>(clock::now().time_since_epoch()).count(); }
 
 std::atomic<bool> g_open{false};
+// A game launcher may opt out of all host UI while keeping the guest HUD and input.
+const bool g_game_ui_only = [] {
+    const char* value = std::getenv("WWHD_GAME_UI_ONLY");
+    return value && std::strcmp(value, "1") == 0;
+}();
 std::atomic<bool> g_perf{false};
 std::atomic<float> g_density{1.0f};
 std::atomic<bool> g_wait_release{false};  // just closed: the game sees no buttons until all are released
@@ -1487,6 +1492,7 @@ void settings_window() {
 // ---------------------------------------------------------------- API
 bool is_open() { return g_open.load(std::memory_order_relaxed); }
 void set_open(bool open) {
+    if (g_game_ui_only) return;
     if (g_open.exchange(open) == open) return;
     for (auto& k : g_held_keys) k = false;
     input::release_keys();  // keys held now belong to the menu (opening) or are not stuck in the game (closing)
@@ -1501,12 +1507,13 @@ bool blocks_input() { return captures() || g_wait_release.load(std::memory_order
 bool captures() { return is_open(); }
 bool perf_shown() { return g_perf.load(std::memory_order_relaxed); }
 void set_perf_shown(bool on) {
+    if (g_game_ui_only) return;
     g_perf = on;
     hostui::post([on] { hostui::set("perfOverlay", on ? "1" : "0"); });
 }
 
 bool key(int code, bool down, bool repeat, int mods) {
-    if (g_no_host_keys) return false;
+    if (g_game_ui_only || g_no_host_keys) return false;
 #ifdef __APPLE__
     // Cmd+, (the macOS settings shortcut; the AppKit host gets it as the app menu's Settings... item)
     if (code == kVK_ANSI_Comma && (mods & kSuper) && !g_capturing_keys.load()) {
@@ -1559,7 +1566,8 @@ ImDrawData* frame(float pw, float ph, void (*renderer_init)()) {
     if (!prefs_read) {
         prefs_read = true;
         std::string v;
-        if (hostui::get("perfOverlay", v)) g_perf = v == "1";
+        if (g_game_ui_only) LOG("[overlay] game UI only");
+        else if (hostui::get("perfOverlay", v)) g_perf = v == "1";
         // the saved controller choice (WWHD_PRO_CONTROLLER wins); it also hides or shows the GamePad screen
         if (!getenv("WWHD_PRO_CONTROLLER") && hostui::get("proController", v))
             hostui::post([pro = v == "1"] { hostui::set_pro_controller(pro); });
@@ -1568,6 +1576,7 @@ ImDrawData* frame(float pw, float ph, void (*renderer_init)()) {
         // the saved gyro settings (WWHD_GYRO overrides the source)
         hostui::post([] { load_gyro(); });
     }
+    if (g_game_ui_only) return nullptr;
     if (!test.done && render::frame_count() + 1 >= test.at) {
         test.done = true;
         if (test.tab >= 0) U.select_tab = U.tab = test.tab;

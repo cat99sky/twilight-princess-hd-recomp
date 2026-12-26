@@ -4,6 +4,7 @@
 #if defined(__APPLE__) && !defined(WWHD_SDL_HOST)
 #define VK_USE_PLATFORM_METAL_EXT  // VK_EXT_metal_surface: AppKit views' CAMetalLayers
 #endif
+#include "validation_diagnostics.h"
 #include "backend.h"
 #include "buffer_cache.h"
 #include "render_prof.h"
@@ -55,6 +56,8 @@ namespace gx2 { uint64_t flips_presented(); void checkpoint_vulkan_caches(); }
 
 namespace gfxvk {
 Renderer R;
+static bool nullSampledImages = false;
+bool null_sampled_images_enabled() { return nullSampledImages; }
 namespace {
 bool perf_enabled() {
   static const bool enabled = std::getenv("WWHD_VK_STATS") != nullptr;
@@ -401,7 +404,7 @@ UploadSlice allocate_upload(VkDeviceSize size, VkDeviceSize alignment) {
   }
   auto buffer = create_buffer(std::max<VkDeviceSize>(32ull<<20,size),
       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
   note_upload_block(buffer);
   R.uploadBlocks.push_back({buffer,0});
@@ -682,9 +685,8 @@ static ImageSourceScope image_source_scope(VkImageLayout layout, bool narrow) {
       return {VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
     case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
-      // Current image consumers are VS/PS only. Add any future compute or
-      // input-attachment consumers here before using this opt-in path for them.
-      return {VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+      return {VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                  (R.enabledFeatures.geometryShader ? VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT : 0u),
               VK_ACCESS_SHADER_READ_BIT};
     default: break; // GENERAL/self-copy and unknown layouts remain conservative.
     }
@@ -718,6 +720,11 @@ void transition_image(Surface *s, VkImageLayout layout,
 static void cleanup_submission(Renderer::Submission& slot) {
   // The submit fence has completed; slices can now be overwritten safely.
   for (auto& block : slot.uploadBlocks) block.used = 0;
+  for (auto b : slot.streamReturns) {
+    if (R.idleStreams.size() < R.submissions.size() && b.size <= (16u << 20)) R.idleStreams.push_back(b);
+    else slot.garbageBuffers.push_back(b);
+  }
+  slot.streamReturns.clear();
   for (auto b : slot.garbageBuffers) {
     if (b.mapped)
       vkUnmapMemory(R.device, b.memory);
@@ -1430,6 +1437,7 @@ void swap() {
   set_present_plan(nullptr);
   std::atomic_ref<uint64_t>(R.frame).fetch_add(1);
   R.completed = R.frame;
+  texture_budget_step();
   buffer_cache_end_frame();
   report_gpu_timestamps();
   perf_hint::frame_done();
@@ -1504,6 +1512,15 @@ void swap() {
           (unsigned long long)ss.diskHits,(unsigned long long)ss.spirvReuseHits,(unsigned long long)ss.spirvCompiles,ss.spirvCompileNs/1e6,
           ss.decompileNs/1e6,(unsigned long long)ss.diskLoads,ss.diskLoadNs/1e6,
           (unsigned long long)ss.diskSaves,ss.diskSaveNs/1e6,ss.diskSavedBytes/double(1<<20),ss.diskSnapshotNs/1e6);
+      if (R.streamSubmissions)
+        LOG("[vulkan stream-out] %llu submissions %.2f MiB, %llu direct vertex binds %.2f MiB, "
+            "%llu writeback batches, %llu fence waits %.2f ms",
+            (unsigned long long)R.streamSubmissions, R.streamBytes/1048576.0,
+            (unsigned long long)R.streamDirect, R.streamDirectBytes/1048576.0,
+            (unsigned long long)R.streamResolves, (unsigned long long)R.streamWaits, R.streamWaitNs/1e6);
+      if (R.indexedExports)
+        LOG("[vulkan stream-out] %llu indexed draws, %llu GPU-gathered bindings",
+            (unsigned long long)R.indexedExports, (unsigned long long)R.indexedGpuGathers);
       LOG("[vulkan pipelines] creates %llu total %.1f ms",
           (unsigned long long)R.pipelineCreates,R.pipelineCreateNs/1e6);
       {
@@ -1643,12 +1660,18 @@ void swap() {
 void set_tv_format(uint32_t format, bool tv) {
   (tv ? R.tv : R.drc).srgb = (format & 0x400) != 0;
 }
+static std::atomic<uint32_t> validationErrors{};
+uint32_t validation_error_count() { return validationErrors.load(); }
 static VKAPI_ATTR VkBool32 VKAPI_CALL debug_message(
     VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT,
     const VkDebugUtilsMessengerCallbackDataEXT *data, void *) {
-  fprintf(stderr, "[vulkan validation %s] %s\n",
-          severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT ? "error" : "warning",
-          data->pMessage);
+  const bool error = (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0;
+  if (error) ++validationErrors;
+  static ValidationDiagnostics diagnostics;
+  diagnostics.record(data->pMessage, [error](std::string_view line) {
+    fprintf(stderr, "[vulkan validation %s] %.*s\n", error ? "error" : "warning",
+            int(line.size()), line.data());
+  });
   return VK_FALSE;
 }
 // Test aids for the paths of older drivers (docs/vulkan.md): WWHD_VK_FORCE_API=1.2 treats every GPU as
@@ -1846,8 +1869,8 @@ static void init_device(std::vector<const char *> extensions,
     auto create = (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(
         R.instance, "vkCreateDebugUtilsMessengerEXT");
     VkDebugUtilsMessengerEXT messenger;
-    if (create)
-      vk_check(create(R.instance, &debug, nullptr, &messenger),
+    if (!create) throw std::runtime_error("validation requested but debug messenger unavailable");
+    vk_check(create(R.instance, &debug, nullptr, &messenger),
                "create validation messenger");
   }
   create_surfaces();
@@ -1936,6 +1959,12 @@ static void init_device(std::vector<const char *> extensions,
   // VkPhysicalDeviceVulkan12Features: Vulkan 1.2 devices and newer
   const bool vulkan12 = deviceApi >= VK_API_VERSION_1_2;
   void **tail = &features.pNext;
+  VkPhysicalDeviceRobustness2FeaturesEXT robustness2{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+  if (has_extension(des, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME)) {
+    *tail = &robustness2;
+    tail = &robustness2.pNext;
+  }
   if (vulkan12) {
     *tail = &available12;
     tail = &available12.pNext;
@@ -1975,6 +2004,7 @@ static void init_device(std::vector<const char *> extensions,
   enabled.largePoints = available.largePoints;
   enabled.dualSrcBlend = available.dualSrcBlend;
   enabled.logicOp = available.logicOp;
+  enabled.geometryShader = available.geometryShader;
   enabled.vertexPipelineStoresAndAtomics = available.vertexPipelineStoresAndAtomics;
   R.enabledFeatures = enabled;
   VkPhysicalDeviceVulkan13Features f13{
@@ -1984,6 +2014,15 @@ static void init_device(std::vector<const char *> extensions,
   f13.dynamicRendering = fdr.dynamicRendering = VK_TRUE;
   void *chain = R.dynamicRenderingKHR ? static_cast<void *>(&fdr) : &f13;
   tail = R.dynamicRenderingKHR ? &fdr.pNext : &f13.pNext;
+  VkPhysicalDeviceRobustness2FeaturesEXT enabledRobustness2{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+  nullSampledImages = robustness2.nullDescriptor == VK_TRUE;
+  if (nullSampledImages) {
+    de.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+    enabledRobustness2.nullDescriptor = VK_TRUE;
+    *tail = &enabledRobustness2;
+    tail = &enabledRobustness2.pNext;
+  }
   if (vulkan12) {
     *tail = &enabled12;
     tail = &enabled12.pNext;
@@ -2166,6 +2205,8 @@ void init() {
 #endif
 void save_renderer_caches() {
   // Called during orderly shutdown under the renderer execution lock.
+  finish_stream_output();
+  flush();  // collect buffers held by the final vertex consumers before releasing the pool
   reset_feedback_images();
   wait_idle();
   destroy_gpu_timestamp_queries();

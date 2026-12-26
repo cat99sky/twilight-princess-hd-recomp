@@ -65,6 +65,7 @@ void threads_ss_targets(ss::Reader r);
 void mem_ss_save(ss::Writer& w);
 bool mem_ss_check(ss::Reader r, std::string& why);
 void mem_ss_load(ss::Reader& r);
+bool fs_save_busy();
 void fs_ss_save(ss::Writer& w);
 void fs_ss_load(ss::Reader& r);
 void ax_ss_save(ss::Writer& w);
@@ -488,7 +489,8 @@ bool do_save(int slot) {
     }
     gx2_ss_drain();
     Writer threads_w;
-    if (!threads_ss_save(threads_w, why)) {
+    if (fs_save_busy()) why = "save file update in progress";
+    if (!why.empty() || !threads_ss_save(threads_w, why)) {
         threads::thaw();
         if (++g_attempts < 30) return false;
         if (!is_auto(slot)) message("Slot %d: not saved (%s)", slot, why.c_str());
@@ -571,6 +573,12 @@ bool do_load(const std::shared_ptr<Snapshot>& s) {
         return true;
     }
     gx2_ss_drain();
+    if (fs_save_busy()) {
+        threads::thaw();
+        if (++g_attempts < 30) return false;
+        message("%s: save file update in progress", slot_label(s->slot).c_str());
+        return true;
+    }
     g_check = s.get();
     bool ok = check_allocs(s->section(kSecAllocs), why) && check_dispatch(s->section(kSecDispatch), why) &&
               mem_ss_check(s->section(kSecHeaps), why) && ax_ss_check(s->section(kSecAudio), why) &&

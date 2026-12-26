@@ -321,10 +321,25 @@ HLE(gx2, GX2SetPixelShader) {
 }
 
 HLE(gx2, GX2SetGeometryShader) {
-    // TODO: geometry shaders (Metal object/mesh shader path)
-    static bool warned = false;
-    if (!warned) { warned = true; LOG("[gx2] geometry shaders not implemented yet"); }
+    static thread_local uint32 tmp[gx2::kNumRegs];
+    const uint32 gs = arg(c, 0);
+    if (gs < 0x10000 || uint64_t(gs) + 0xC0 > (1ull << 32)) return;
+    gx2::bind_geometry_shader_regs(tmp, gs);
+    set_regs(mmSQ_PGM_START_GS, tmp + mmSQ_PGM_START_GS, 2);
+    set_regs(mmSQ_PGM_START_VS, tmp + mmSQ_PGM_START_VS, 2);
+    for (uint32 reg : std::initializer_list<uint32>{mmSQ_PGM_RESOURCES_GS, mmVGT_GS_OUT_PRIM_TYPE,
+             REGADDR::VGT_GS_MODE, mmPA_CL_VS_OUT_CNTL, mmSQ_PGM_RESOURCES_VS, mmSQ_GS_VERT_ITEMSIZE,
+             mmSPI_VS_OUT_CONFIG, mmVGT_STRMOUT_BUFFER_EN, mmSQ_GSVS_RING_ITEMSIZE})
+        set_reg(reg, tmp[reg]);
+    if (auto n = std::min(ld32(gs + 28), 10u))
+        set_regs(mmSPI_VS_OUT_ID_0, tmp + mmSPI_VS_OUT_ID_0, n);
+    if (ld32(gs + 0x8C))
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto reg = mmVGT_STRMOUT_VTX_STRIDE_0 + 4 * i;
+            set_reg(reg, tmp[reg]);
+        }
 }
+// ES/GS interface variables and host scratch replace the hardware rings.
 HLE(gx2, GX2SetGeometryShaderInputRingBuffer) {}
 HLE(gx2, GX2SetGeometryShaderOutputRingBuffer) {}
 

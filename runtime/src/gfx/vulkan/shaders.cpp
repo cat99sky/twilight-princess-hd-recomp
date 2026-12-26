@@ -1,4 +1,8 @@
 // Real Latte microcode -> Cemu GLSL -> SPIR-V for the Vulkan backend.
+#include "runtime.h"
+#include "write_watch.h"
+#include "program_hash_cache.h"
+#include "api.h"
 #include "shaders.h"
 #include "mods/cemu_pack.h"
 #include "mods/shader_interface.h"
@@ -37,8 +41,13 @@ using Latte::REGADDR;
 namespace {
 std::unordered_map<uint64_t, std::unique_ptr<Shader>> shaders;
 std::unordered_map<uint64_t, LatteFetchShader*> fetchShaders;
-struct ProgramHash { uint64_t hash = 0, frame = ~uint64_t{0}; };
-std::unordered_map<uint64_t, ProgramHash> programHashes;
+struct ProgramWatch {
+    static bool active() { return wwatch::active(); }
+    static uint64_t arm(uint32_t a, uint32_t n) { return wwatch::arm(a, n); }
+    static bool written_since(uint32_t a, uint32_t n, uint64_t stamp) { return wwatch::written_since(a, n, stamp); }
+    static uint64_t write_seq() { return wwatch::write_seq(); }
+};
+ProgramHashCache<ProgramWatch> programHashes;
 struct LastShader {
     const uint32_t* regs = nullptr;
     LatteFetchShader* fetch = nullptr;
@@ -82,10 +91,14 @@ struct DiskShader {
     std::string source;
     std::vector<uint32_t> words;
     bool vertex;
-    bool fromDisk = false, used = false;
     size_t record_bytes() const { return 20 + source.size() + words.size() * 4; }
 };
-std::unordered_map<uint64_t, DiskShader> diskShaders;
+// Immutable shader data may outlive a render-thread cache eviction while being saved.
+struct DiskEntry {
+    std::shared_ptr<const DiskShader> shader;
+    bool fromDisk, used;
+};
+std::unordered_map<uint64_t, DiskEntry> diskShaders;
 std::vector<uint64_t> evictionCandidates;
 std::string diskPath;
 bool diskInitialized = false, diskDirty = false;
@@ -120,7 +133,7 @@ bool cache_spirv_valid(const std::vector<uint32_t>& words) {
     return words.size()>5;
 }
 bool decode_disk_cache(const std::vector<uint8_t>& file,
-                      std::unordered_map<uint64_t,DiskShader>& result) {
+                      std::unordered_map<uint64_t,DiskEntry>& result) {
     // 8-byte schema, fingerprint, payload length, checksum, record count.
     if(file.size()<40 || file.size()>maxCacheBytes || memcmp(file.data(),"WWVKSC02",8)) return false;
     size_t pos=8; uint64_t fingerprint,length,checksum,count;
@@ -128,7 +141,7 @@ bool decode_disk_cache(const std::vector<uint8_t>& file,
        !cache_take(file,pos,length,8) || length!=file.size()-40 ||
        !cache_take(file,pos,checksum,8) || checksum!=cache_checksum(file.data()+40,file.size()-40) ||
        !cache_take(file,pos,count,8) || count>maxCacheEntries) return false;
-    std::unordered_map<uint64_t,DiskShader> decoded;
+    std::unordered_map<uint64_t,DiskEntry> decoded;
     for(uint64_t i=0;i<count;++i) {
         uint64_t key,stage,sourceLength,wordCount;
         if(!cache_take(file,pos,key,8) || !cache_take(file,pos,stage,4) || stage>1 ||
@@ -137,7 +150,6 @@ bool decode_disk_cache(const std::vector<uint8_t>& file,
            sourceLength>file.size()-pos || wordCount>(file.size()-pos-sourceLength)/4) return false;
         DiskShader entry;
         entry.vertex=stage!=0;
-        entry.fromDisk=true;
         entry.source.assign(reinterpret_cast<const char*>(file.data()+pos),size_t(sourceLength));
         pos+=sourceLength;
         entry.words.reserve(size_t(wordCount));
@@ -145,7 +157,9 @@ bool decode_disk_cache(const std::vector<uint8_t>& file,
             uint64_t word; if(!cache_take(file,pos,word,4)) return false;
             entry.words.push_back(uint32_t(word));
         }
-        if(!cache_spirv_valid(entry.words) || !decoded.emplace(key,std::move(entry)).second) return false;
+        if(!cache_spirv_valid(entry.words)) return false;
+        auto shader = std::make_shared<const DiskShader>(std::move(entry));
+        if(!decoded.emplace(key, DiskEntry{std::move(shader), true, false}).second) return false;
     }
     if(pos!=file.size()) return false;
     result=std::move(decoded); return true;
@@ -182,13 +196,30 @@ void initialize_disk_cache() {
 }
 
 uint64_t program_hash(uint32_t address, uint32_t size, uint64_t frame) {
-    // Include size: the same address can refer to different program ranges.
-    auto& entry = programHashes[(uint64_t(address) << 32) | size];
-    if (frame == ~uint64_t{0} || entry.frame != frame) {
-        entry.hash = hash_bytes(ppc_ptr(address), size);
-        entry.frame = frame;
+    // Include size: the same address can refer to different program ranges. Hashed again on a new
+    // frame only if the program's pages were written (WWHD_VK_PROGRAM_HASH_WATCH=0: every frame).
+    static const bool watch = [] {
+        const char* e = std::getenv("WWHD_VK_PROGRAM_HASH_WATCH");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    static const bool verify = std::getenv("WWHD_VK_PROGRAM_HASH_VERIFY") != nullptr;
+    programHashes.watchEnabled = watch;
+    programHashes.verify = verify;
+    static const bool report = std::getenv("WWHD_VK_STATS") || std::getenv("WWHD_VK_CPU_ONLY_STATS");
+    static uint64_t reportedFrame = 0;
+    if (report && frame != ~uint64_t{0} && frame >= reportedFrame + 600) {
+        const auto& st = programHashes.stats;
+        if (reportedFrame)
+            ::log_msg("[vulkan program hash] %zu programs; lookups %llu, hashed %llu (every frame while written: %llu), "
+                      "unchanged by write watch %llu, same frame %llu; became dynamic %llu; verified %llu, mismatches %llu; hashed %.1f MiB, skipped %.1f MiB",
+                      programHashes.size(), (unsigned long long)st.lookups, (unsigned long long)st.hashes,
+                      (unsigned long long)st.dynamicHashes, (unsigned long long)st.watchedHits,
+                      (unsigned long long)st.frameHits, (unsigned long long)st.becameDynamic,
+                      (unsigned long long)st.verified, (unsigned long long)st.mismatches,
+                      st.hashedBytes / 1048576.0, st.skippedBytes / 1048576.0);
+        reportedFrame = frame;
     }
-    return entry.hash;
+    return programHashes.get(address, size, frame, [&] { return hash_bytes(ppc_ptr(address), size); });
 }
 // Shader keys (two levels, as Cemu's LatteShader.cpp base and auxiliary hashes, but exact about
 // what our GLSL path reads; docs/vulkan.md, "Shader keys"):
@@ -485,7 +516,7 @@ bool decompile(Shader& shader, const uint32_t* regs, bool vertex, LatteFetchShad
         shader.error = "Vulkan renderer was not selected before shader translation"; return false;
     }
     if ((regs[Latte::REGADDR::VGT_GS_MODE] & 3) != 0) {
-        shader.error = "geometry shaders are not implemented by this Vulkan backend"; return false;
+        shader.error = "geometry rasterization is unavailable outside the stream pass"; return false;
     }
     if (vertex && !fetch) { shader.error = "vertex shader has no fetch program"; return false; }
     LatteShader_UpdatePSInputs(const_cast<uint32_t*>(regs));
@@ -604,14 +635,13 @@ void verify_key(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, uint
 
 void select_renderer() { g_renderer = std::make_unique<VulkanRenderer>(); }
 
-std::vector<uint32_t> compile_glsl(const std::string& source, bool vertex, std::string* error) {
+static std::vector<uint32_t> compile_stage(const std::string& source, EShLanguage stage, std::string* error) {
     static std::once_flag init;
     static bool initialized = false;
     std::call_once(init, [] { initialized = glslang::InitializeProcess(); });
     if (error) error->clear();
     auto fail = [&](const std::string& reason) { if (error) *error = reason; return std::vector<uint32_t>{}; };
     if (!initialized) return fail("glslang initialization failed");
-    EShLanguage stage = vertex ? EShLangVertex : EShLangFragment;
     glslang::TShader shader(stage);
     const char* text = source.c_str();
     shader.setStrings(&text, 1);
@@ -670,6 +700,80 @@ DescriptorRankPlan make_descriptor_rank_plan(const LatteDecompilerShaderResource
     plan.count = uint8_t(count);
     plan.valid = true;
     return plan;
+}
+
+std::vector<uint32_t> compile_glsl(const std::string& source, bool vertex, std::string* error) {
+    return compile_stage(source, vertex ? EShLangVertex : EShLangFragment, error);
+}
+
+static std::unordered_map<uint64_t, std::unique_ptr<GeometryPair>> geometryPairs;
+
+GeometryPair* geometry_stream(const uint32_t* regs, LatteFetchShader* fetch, uint64_t fetchKey) {
+    // The copy program is part of the GS interface. Include all three programs,
+    // even when guest code has replaced one in-place during the same frame.
+    struct Program { uint8_t* data; uint32_t bytes; };
+    Program programs[3]{};
+    uint64_t key = legacy_state_hash(regs, fetchKey, true);
+    unsigned index = 0;
+    for (auto start : {mmSQ_PGM_START_ES, mmSQ_PGM_START_GS, mmSQ_PGM_START_VS}) {
+        const uint64_t address = uint64_t(regs[start]) << 8;
+        const uint64_t size = uint64_t(regs[start + 1]) << 3;
+        if (!size || size > 0x100000 || address < 0x10000 || address + size > (1ull << 32)) return nullptr;
+        resolve_stream_range(address, size);
+        auto data = ppc_ptr(uint32_t(address));
+        key = hash_bytes(data, size, key ^ size);
+        programs[index++] = {data, uint32_t(size)};
+    }
+    for (auto reg : {mmVGT_GS_OUT_PRIM_TYPE, mmSQ_GS_VERT_ITEMSIZE, mmSQ_GSVS_RING_ITEMSIZE})
+        key = hash_bytes(regs + reg, 4, key);
+    // Texture addresses may change every draw. Only dimension, interpretation
+    // and format specialize generated code, just as for vertex textures.
+    for (uint32_t unit = 0; unit < LATTE_NUM_MAX_TEX_UNITS; ++unit) {
+        const auto* tex = regs + REGADDR::SQ_TEX_RESOURCE_WORD0_N_GS + unit * 7;
+        const uint32_t properties[] = {(tex[0] & 7) | (tex[4] & 0x300), tex[1] & 0x3F00000};
+        key = hash_bytes(properties, sizeof(properties), key);
+    }
+    auto& cached = geometryPairs[key];
+    if (cached) return cached.get();
+    cached = std::make_unique<GeometryPair>();
+    auto& pair = *cached;
+    LatteShader_UpdatePSInputs(const_cast<uint32_t*>(regs));
+    LatteDecompilerOptions options;
+    options.strictMul = options.usesGeometryShader = options.useTFViaSSBO = true;
+    for (auto* stage : {&pair.es, &pair.gs}) {
+        const bool gs = stage == &pair.gs;
+        stage->vertex = !gs;
+        stage->geometry = gs;
+        stage->key = stage->pipelineId = key ^ (gs ? 0x4753ull : 0x4553ull);
+        LatteDecompilerOutput_t out{};
+        auto* state = const_cast<uint32_t*>(regs);
+        if (gs) {
+            LatteDecompiler_DecompileGeometryShader(key, state, programs[1].data, programs[1].bytes,
+                programs[2].data, programs[2].bytes, pair.es.dec->ringParameterCount, options, &out);
+            pair.direct = out.geometryDirect;
+            pair.maxVertices = out.geometryMaxVertices;
+        } else {
+            LatteDecompiler_DecompileVertexShader(key, state, programs[0].data, programs[0].bytes, fetch, options, &out);
+        }
+        if (!out.shader || out.shader->hasError || !out.shader->strBuf_shaderSource ||
+            (gs != (out.resourceMappingVK.tfStorageBindingPoint >= 0))) {
+            free_decompiler(out.shader);
+            stage->error = "invalid geometry stream interface";
+            break;
+        }
+        stage->dec = FinishDecompiledShader(out);
+        stage->mapping = out.resourceMappingVK;
+        stage->uniforms = out.uniformOffsetsVK;
+        stage->descriptorRanks = make_descriptor_rank_plan(stage->mapping, *stage->dec);
+        stage->glsl = stage->dec->strBuf_shaderSource->c_str();
+        stage->spirv = compile_stage(stage->glsl, gs ? EShLangGeometry : EShLangVertex, &stage->error);
+        if (!stage->ready()) {
+            fprintf(stderr, "[vk] stream %s compilation failed: %s\n", gs ? "GS" : "ES", stage->error.c_str());
+            if (getenv("WWHD_VK_DUMP_GS")) fprintf(stderr, "%s\n", stage->glsl.c_str());
+            break;
+        }
+    }
+    return &pair;
 }
 
 LatteFetchShader* get_fetch_shader(const uint32_t* regs, uint64_t* keyOut, uint64_t frame) {
@@ -821,9 +925,9 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
     uint64_t spirvKey=cache_checksum(reinterpret_cast<const uint8_t*>(shader->glsl.data()),shader->glsl.size()) ^
         cache_fingerprint() ^ (vertex ? 0x9E3779B97F4A7C15ull : 0xD1B54A32D192ED03ull);
     auto cached=diskShaders.find(spirvKey);
-    if(cached!=diskShaders.end() && cached->second.vertex==vertex && cached->second.source==shader->glsl) {
+    if(cached!=diskShaders.end() && cached->second.shader->vertex==vertex && cached->second.shader->source==shader->glsl) {
         cached->second.used=true;
-        shader->spirv=cached->second.words;
+        shader->spirv=cached->second.shader->words;
         if(cached->second.fromDisk) ++stats.diskHits;
         else ++stats.spirvReuseHits;
     } else {
@@ -834,7 +938,7 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
             std::chrono::steady_clock::now()-compileStart).count();
         if(shader->glsl.size()<=maxSourceBytes &&
            cache_spirv_valid(shader->spirv)) {
-            size_t oldBytes=cached==diskShaders.end() ? 0 : cached->second.record_bytes();
+            size_t oldBytes=cached==diskShaders.end() ? 0 : cached->second.shader->record_bytes();
             size_t newBytes=20+shader->glsl.size()+shader->spirv.size()*4;
             auto fits = [&] {
                 return newBytes<=maxCacheBytes-(diskBytes-oldBytes) &&
@@ -847,11 +951,12 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
                 evictionCandidates.pop_back();
                 auto victim=diskShaders.find(key);
                 if(key==spirvKey || victim==diskShaders.end() || victim->second.used) continue;
-                diskBytes-=victim->second.record_bytes();
+                diskBytes-=victim->second.shader->record_bytes();
                 diskShaders.erase(victim);
             }
             if(fits()) {
-                diskShaders.insert_or_assign(spirvKey,DiskShader{shader->glsl,shader->spirv,vertex,false,true});
+                auto compiled = std::make_shared<const DiskShader>(DiskShader{shader->glsl, shader->spirv, vertex});
+                diskShaders.insert_or_assign(spirvKey, DiskEntry{std::move(compiled), false, true});
                 diskBytes=diskBytes-oldBytes+newBytes;
                 ++diskRevision;
                 diskDirty=!diskPath.empty();
@@ -882,14 +987,14 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
 }
 
 namespace {
-using DiskSnapshot = std::vector<std::pair<uint64_t,DiskShader>>;
+using DiskSnapshot = std::vector<std::pair<uint64_t,std::shared_ptr<const DiskShader>>>;
 struct DiskSaveResult { uint64_t revision=0, bytes=0, ns=0; bool saved=false; };
 std::future<DiskSaveResult> diskSaveJob;
 DiskSnapshot snapshot_disk_shaders() {
     auto start=std::chrono::steady_clock::now();
     DiskSnapshot snapshot;
     snapshot.reserve(diskShaders.size());
-    for(const auto& entry:diskShaders) snapshot.push_back(entry);
+    for(const auto& [key, entry] : diskShaders) snapshot.emplace_back(key, entry.shader);
     stats.diskSnapshotNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now()-start).count();
     return snapshot;
@@ -908,13 +1013,15 @@ DiskSaveResult write_shader_snapshot(DiskSnapshot snapshot,std::string path,uint
     try {
         std::vector<uint8_t> payload;
         size_t expected=0;
-        for(const auto& [key,entry]:snapshot) {
+        for(const auto& [key, shader] : snapshot) {
+            const auto& entry = *shader;
             size_t bytes=entry.record_bytes();
             if(bytes>maxCacheBytes-40-expected) return finish();
             expected+=bytes;
         }
         payload.reserve(expected);
-        for(const auto& [key,entry]:snapshot) {
+        for(const auto& [key, shader] : snapshot) {
+            const auto& entry = *shader;
             cache_put(payload,key,8); cache_put(payload,entry.vertex,4);
             cache_put(payload,entry.source.size(),4); cache_put(payload,entry.words.size(),4);
             payload.insert(payload.end(),entry.source.begin(),entry.source.end());
@@ -1006,15 +1113,18 @@ void pack_uniforms_into(const uint32_t* regs, const Shader& shader,
     auto put = [&](int offset, float value) { copy(offset, &value, sizeof value); };
     auto bitsf = [](uint32_t value) { float result; memcpy(&result, &value, 4); return result; };
     uint32_t aluBase = mmSQ_ALU_CONSTANT0_0 + (shader.vertex ? 0x400 : 0);
-    uint32_t blockBase = shader.vertex ? mmSQ_VTX_UNIFORM_BLOCK_START : mmSQ_PS_UNIFORM_BLOCK_START;
+    uint32_t blockBase = shader.geometry ? mmSQ_GS_UNIFORM_BLOCK_START :
+                         shader.vertex ? mmSQ_VTX_UNIFORM_BLOCK_START : mmSQ_PS_UNIFORM_BLOCK_START;
     if (offsets.offset_remapped >= 0) {
         for (const auto& entry : shader.dec->list_remappedUniformEntries_register)
             copy(offsets.offset_remapped + entry.mappedIndexOffset, regs + aluBase + entry.indexOffset / 4, 16);
         for (const auto& group : shader.dec->list_remappedUniformEntries_bufferGroups) {
             uint32_t address = regs[blockBase + group.kcacheBankIdOffset / 4];
             if (!address) continue;
-            for (const auto& entry : group.entries)
+            for (const auto& entry : group.entries) {
+                resolve_stream_range(address + entry.indexOffset, 16);
                 copy(offsets.offset_remapped + entry.mappedIndexOffset, ppc_ptr(address + entry.indexOffset), 16);
+            }
         }
     }
     if (offsets.offset_uniformRegister >= 0)
@@ -1046,6 +1156,21 @@ std::vector<uint8_t> pack_uniforms(const uint32_t* regs, const Shader& shader,
     return data;
 }
 
+bool program_hash_smoke_test() {
+    const auto addr=mem::host_alloc(4096,4096);
+    auto* bytes=mem::ptr(addr);
+    memset(bytes,0x91,4096);
+    for(uint64_t frame=1;frame<=16;++frame) {
+        if(frame==5)bytes[257]^=0xff;
+        if(frame==9) {
+            bytes[4095]^=0xff;
+            reset_shader_memoization();
+        }
+        if(program_hash(addr,4096,frame)!=hash_bytes(bytes,4096))return false;
+    }
+    return !programHashes.stats.mismatches;
+}
+
 void reset_shader_memoization() {
     stateMemo.reset();
     lastFetch = {};
@@ -1055,6 +1180,11 @@ void reset_shader_memoization() {
 
 void clear_shader_cache() {
     for (auto& [key, shader] : shaders) free_decompiler(shader->dec);
+    for (auto& [key, pair] : geometryPairs) {
+        free_decompiler(pair->es.dec);
+        free_decompiler(pair->gs.dec);
+    }
+    geometryPairs.clear();
     shaders.clear();
     variants.clear();
     programUses.clear();

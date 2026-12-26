@@ -2875,8 +2875,16 @@ void _emitGSReadInputVFetchCode(LatteDecompilerShaderContext* shaderContext, Lat
 		cemu_assert_unimplemented();
 	if (texInstruction->textureFetch.srcSel[1] >= 4)
 		cemu_assert_unimplemented();
-	// todo: Index type
-	src->add("0");
+	// GX2 supplies the first three input vertex offsets in R0.xyz.
+	const auto vertex = texInstruction->textureFetch.srcSel[0];
+	const auto primitive = shaderContext->contextRegisters[Latte::REGADDR::VGT_PRIMITIVE_TYPE];
+	if (texInstruction->srcGpr != 0 || vertex >= (primitive == 1 ? 1 : primitive == 2 ? 2 : 3) ||
+		texInstruction->textureFetch.offset / 16 >= shaderContext->shader->ringParameterCountFromPrevStage)
+	{
+		shaderContext->shader->hasError = true;
+		return;
+	}
+	src->addFmt("{}", uint32(vertex));
 	src->addFmt("].passV2GParameter{}.", texInstruction->textureFetch.offset/16);
 
 
@@ -3308,54 +3316,32 @@ void _emitCFRingWriteCode(LatteDecompilerShaderContext* shaderContext, LatteDeco
 		for (uint32 burstIndex = 0; burstIndex < (cfInstruction->exportBurstCount + 1); burstIndex++)
 		{
 			parameterOffset = ((cfInstruction->exportArrayBase * 4 + burstIndex*0x10) % bytesPerVertex);
-			// find matching stream write in copy shader
-			LatteGSCopyShaderStreamWrite_t* streamWrite = nullptr;
-			for (auto& it : shaderContext->parsedGSCopyShader->list_streamWrites)
+			// A copy shader can route one ring parameter to several slots.
+			for (const auto& write : shaderContext->parsedGSCopyShader->list_streamWrites)
 			{
-				if (it.offset == parameterOffset)
+				if (write.offset != parameterOffset) continue;
+				const auto mask = cfInstruction->memWriteCompMask & write.memWriteCompMask;
+				for (uint32 i = 0; i < 4; ++i)
 				{
-					streamWrite = &it;
-					break;
+					if (!(mask & (1u << i))) continue;
+					const auto word = write.exportArrayBase + i;
+					if (shaderContext->output->geometryDirect)
+						src->addFmt("if (gsRecord < gsEnd) {{ sb_buffer[sbBase{} + {}]", write.bufferIndex, word);
+					else if (shaderContext->options->useTFViaSSBO)
+					{
+						// Each value has a validity word so guest padding survives compaction.
+						src->addFmt("if (gsRecord < gsEnd) {{ sb_buffer[sbBase{} + {}] = 1; ",
+							write.bufferIndex, word*2+1);
+						src->addFmt("sb_buffer[sbBase{} + {}]", write.bufferIndex, word*2);
+					}
+					else
+						src->addFmt("sb{}[{}]", write.bufferIndex, word);
+					src->add(" = ");
+					_emitTypeConversionPrefix(shaderContext, shaderContext->typeTracker.defaultDataType, LATTE_DECOMPILER_DTYPE_SIGNED_INT);
+					src->addFmt("{}.{}", _getRegisterVarName(shaderContext, cfInstruction->exportSourceGPR + burstIndex), "xyzw"[i]);
+					_emitTypeConversionSuffix(shaderContext, shaderContext->typeTracker.defaultDataType, LATTE_DECOMPILER_DTYPE_SIGNED_INT);
+					src->add(shaderContext->options->useTFViaSSBO ? "; }" _CRLF : ";" _CRLF);
 				}
-			}
-			if (streamWrite == nullptr)
-			{
-				cemu_assert_suspicious();
-				return;
-			}
-
-			for (sint32 i = 0; i < 4; i++)
-			{
-				if ((cfInstruction->memWriteCompMask&(1 << i)) == 0)
-					continue;
-
-				if (shaderContext->options->useTFViaSSBO)
-				{
-					uint32 u32Offset = streamWrite->exportArrayBase + i;
-					src->addFmt("sb_buffer[sbBase{} + {}]", streamWrite->bufferIndex, u32Offset);
-				}
-				else
-				{
-					src->addFmt("sb{}[{}]", streamWrite->bufferIndex, streamWrite->exportArrayBase + i);
-				}
-
-				src->add(" = ");
-
-				_emitTypeConversionPrefix(shaderContext, shaderContext->typeTracker.defaultDataType, LATTE_DECOMPILER_DTYPE_SIGNED_INT);
-
-				src->addFmt("{}.", _getRegisterVarName(shaderContext, cfInstruction->exportSourceGPR+burstIndex));
-				if (i == 0)
-					src->add("x");
-				else if (i == 1)
-					src->add("y");
-				else if (i == 2)
-					src->add("z");
-				else if (i == 3)
-					src->add("w");
-
-				_emitTypeConversionSuffix(shaderContext, shaderContext->typeTracker.defaultDataType, LATTE_DECOMPILER_DTYPE_SIGNED_INT);
-
-				src->add(";" _CRLF);
 			}
 		}
 		return;
@@ -3645,29 +3631,41 @@ void LatteDecompiler_emitClauseCode(LatteDecompilerShaderContext* shaderContext,
 	}
 	else if( cfInstruction->type == GPU7_CF_INST_MEM_RING_WRITE )
 	{
+		if (shaderContext->analyzer.modifiesPixelActiveState)
+			src->addFmt("if( {} ) {{" _CRLF, _getActiveMaskCVarName(shaderContext, cfInstruction->activeStackDepth + 1));
 		_emitCFRingWriteCode(shaderContext, cfInstruction);
+		if (shaderContext->analyzer.modifiesPixelActiveState)
+			src->add("}" _CRLF);
 	}
 	else if( cfInstruction->type == GPU7_CF_INST_EMIT_VERTEX )
 	{
 		if( shaderContext->analyzer.modifiesPixelActiveState )
 			src->addFmt("if( {} == true ) {{" _CRLF, _getActiveMaskCVarName(shaderContext, cfInstruction->activeStackDepth + 1));
-		// write point size
-		if (shaderContext->analyzer.outputPointSize && shaderContext->analyzer.writesPointSize == false)
-			src->add("gl_PointSize = uf_pointSize;" _CRLF);
-		// emit vertex
-		src->add("EmitVertex();" _CRLF);
-		// increment transform feedback pointer
 		if (shaderContext->analyzer.useSSBOForStreamout)
 		{
-			for (sint32 i = 0; i < LATTE_NUM_STREAMOUT_BUFFER; i++)
+			if (!cfInstruction->cutOnly)
 			{
-				if (!shaderContext->output->streamoutBufferWriteMask[i])
-					continue;
-				cemu_assert_debug((shaderContext->output->streamoutBufferStride[i] & 3) == 0);
-				src->addFmt("sbBase{} += {};" _CRLF, i, shaderContext->output->streamoutBufferStride[i] / 4);
+				src->add(shaderContext->output->geometryDirect ?
+					"if (gsRecord < gsEnd) { ++gsRecord;" _CRLF :
+					"if (gsRecord < gsEnd) { sb_buffer[gsRecord++] = 1;" _CRLF);
+				for (sint32 i = 0; i < LATTE_NUM_STREAMOUT_BUFFER; i++)
+					if (shaderContext->output->streamoutBufferWriteMask[i])
+						src->addFmt("sbBase{} += {};" _CRLF, i, shaderContext->output->streamoutBufferStride[i] / (shaderContext->output->geometryDirect ? 4 : 2));
+				src->add("}" _CRLF);
 			}
+			if (cfInstruction->cutAfterEmit)
+				src->add("if (gsRecord > gsBegin) sb_buffer[gsRecord-1] = 2;" _CRLF);
 		}
-
+		else
+		{
+			if (!cfInstruction->cutOnly)
+			{
+				if (shaderContext->analyzer.outputPointSize && !shaderContext->analyzer.writesPointSize)
+					src->add("gl_PointSize = uf_pointSize;" _CRLF);
+				src->add("EmitVertex();" _CRLF);
+			}
+			if (cfInstruction->cutAfterEmit) src->add("EndPrimitive();" _CRLF);
+		}
 		if( shaderContext->analyzer.modifiesPixelActiveState )
 			src->add("}" _CRLF);
 	}
@@ -3938,6 +3936,17 @@ void LatteDecompiler_emitGLSLShader(LatteDecompilerShaderContext* shaderContext,
 			continue;
 		src->addFmt("float cubeMapArrayIndex{} = 0.0;" _CRLF, i);
 	}
+	if (shaderContext->options->usesGeometryShader && shaderContext->options->useTFViaSSBO)
+	{
+		if (shader->shaderType == LatteConst::ShaderType::Vertex)
+			src->add("v2g.streamInstance = gl_InstanceID;" _CRLF);
+		else if (shader->shaderType == LatteConst::ShaderType::Geometry && shaderContext->analyzer.useSSBOForStreamout)
+		{
+			const auto limit = shaderContext->output->geometryMaxVertices;
+			src->addFmt("int gsBegin = (v2g[0].streamInstance * uf_verticesPerInstance + gl_PrimitiveIDIn) * {};" _CRLF, limit);
+			src->addFmt("int gsRecord = gsBegin, gsEnd = gsBegin + {};" _CRLF, limit);
+		}
+	}
 	// init base offset for streamout buffer writes
 	if (shaderContext->analyzer.useSSBOForStreamout && (shader->shaderType == LatteConst::ShaderType::Vertex || shader->shaderType == LatteConst::ShaderType::Geometry))
 	{
@@ -3950,16 +3959,8 @@ void LatteDecompiler_emitGLSLShader(LatteDecompilerShaderContext* shaderContext,
 
 			if (shader->shaderType == LatteConst::ShaderType::Vertex) // vertex shader
 				src->addFmt("int sbBase{} = uf_streamoutBufferBase{}/4 + (gl_VertexID + abs(uf_verticesPerInstance) * gl_InstanceID)*{};" _CRLF, i, i, shaderContext->output->streamoutBufferStride[i] / 4);
-			else // geometry shader
-			{
-				uint32 gsOutPrimType = shaderContext->contextRegisters[mmVGT_GS_OUT_PRIM_TYPE];
-				uint32 bytesPerVertex = shaderContext->contextRegisters[mmSQ_GS_VERT_ITEMSIZE] * 4;
-				uint32 maxVerticesInGS = ((shaderContext->contextRegisters[mmSQ_GSVS_RING_ITEMSIZE] & 0x7FFF) * 4) / bytesPerVertex;
-				
-				cemu_assert_debug(gsOutPrimType == 0); // currently we only properly handle GS output primitive points
-				
-				src->addFmt("int sbBase{} = uf_streamoutBufferBase{}/4 + (gl_PrimitiveIDIn * {})*{};" _CRLF, i, i, maxVerticesInGS, shaderContext->output->streamoutBufferStride[i] / 4);
-			}
+			else
+				src->addFmt("int sbBase{} = uf_streamoutBufferBase{}/4 + gsBegin * {};" _CRLF, i, i, shaderContext->output->streamoutBufferStride[i] / (shaderContext->output->geometryDirect ? 4 : 2));
 		}
 
 	}

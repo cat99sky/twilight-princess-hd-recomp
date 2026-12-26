@@ -583,9 +583,13 @@ bool pipeline_lookaside_enabled() {
 }
 Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
                    LatteFetchShader *fs, VkPrimitiveTopology topology,
-                   const std::array<Surface *, 8> &colors, Surface *depth) {
+                   const std::array<Surface *, 8> &colors, Surface *depth, vk::Shader* gs = nullptr) {
   if(preparation_stats_enabled())++R.cpuPreparation.pipelineLookups;
-  const PipelineKey key = pipeline_key(r, vs, ps, fs, topology, colors, depth);
+  auto key = pipeline_key(r, vs, ps, fs, topology, colors, depth);
+  if (gs) {
+    key.reserved = 2; // ES + GS discard, no fragment stage
+    key.ps = gs->pipelineId;
+  }
   std::array<VkFormat, 8> formats{};
   uint32_t ncolor = 0;
   for (int i = 0; i < 8; i++) {
@@ -618,7 +622,8 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
   if (auto it = pipelines.find(key); it != pipelines.end())
     return remember(it->second);
   Pipeline p;
-  vk::Shader *shaders[] = {vs, ps};
+  vk::Shader *shaders[] = {vs, gs ? gs : ps};
+  const auto secondStage = gs ? VK_SHADER_STAGE_GEOMETRY_BIT : VK_SHADER_STAGE_FRAGMENT_BIT;
   uint32_t uniformBindings = 0;
   for (auto *shader : shaders) {
     if (!shader) continue;
@@ -633,7 +638,7 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
   const auto uniformType = p.dynamicUniforms
       ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
       : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-  const int stageCount = ps ? 2 : 1;
+  const int stageCount = shaders[1] ? 2 : 1;
   for (int st = 0; st < stageCount; st++) {
     auto &m = shaders[st]->mapping;
     std::vector<VkDescriptorSetLayoutBinding> b;
@@ -641,7 +646,7 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
       if (i >= 0)
         b.push_back(
             {uint32_t(i), t, 1,
-             VkShaderStageFlags(st ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT),
+             VkShaderStageFlags(st ? secondStage : VK_SHADER_STAGE_VERTEX_BIT),
              nullptr});
     };
     add(m.uniformVarsBufferBindingPoint, uniformType);
@@ -673,7 +678,7 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
              "shader module");
     stages[i] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     stages[i].stage =
-        i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
+        i ? secondStage : VK_SHADER_STAGE_VERTEX_BIT;
     stages[i].module = modules[i];
     stages[i].pName = "main";
   }
@@ -1565,6 +1570,10 @@ struct StreamOutCapture {
   struct Span { uint32_t guest = 0, bytes = 0, storageOffset = 0; int32_t shaderBaseBytes = 0; };
   std::array<Span, LATTE_NUM_STREAMOUT_BUFFER> slots{};
   Buffer storage{};
+  // Variable GS exports resolve before this draw returns because the next GX2 command
+  // can observe the actual number of emitted vertices through the cursors.
+  uint32_t* geometryRegs = nullptr;
+  uint32_t maxEmits = 0, invocations = 0;
   int32_t verticesPerInstance = 0; // negative for a guest vertex ID table at SSBO word zero
   // Mapped coherent storage. The producer and direct vertex consumers own separate fences.
 };
@@ -1701,6 +1710,7 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
   else
     supportUniforms.clear();
   uint32_t block =
+      sh->geometry ? mmSQ_GS_UNIFORM_BLOCK_START :
       sh->vertex ? mmSQ_VTX_UNIFORM_BLOCK_START : mmSQ_PS_UNIFORM_BLOCK_START;
   for (int i = 0; i < 16; i++)
     if (m.uniformBuffersBindingPoint[i] >= 0) {
@@ -1715,7 +1725,7 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
       if (addr) rprof::guest_read(rprof::kUpUbo, addr, size);
     }
   rprof::mark(rprof::kUniforms);
-  uint32_t texbase = sh->vertex ? REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS
+  uint32_t texbase = sh->geometry ? REGADDR::SQ_TEX_RESOURCE_WORD0_N_GS : sh->vertex ? REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS
                                 : REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS;
   for (int i = 0; i < sh->dec->textureUnitListCount; i++) {
     uint32_t unit = sh->dec->textureUnitList[i];
@@ -1731,7 +1741,7 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
     if (imageCount >= imageInfos.size())
       throw std::runtime_error("stage image descriptor capacity exceeded");
     const uint32_t* samplerWords = r + REGADDR::SQ_TEX_SAMPLER_WORD0_0 +
-                                    ((sh->vertex ? 18 : 0) + samplerId) * 3;
+                                    ((sh->geometry ? 36 : sh->vertex ? 18 : 0) + samplerId) * 3;
     auto &info = imageInfos[imageCount++];
     auto &write = appendWrite(rankPlan.textures[unit]);
     write.dstBinding = binding;
@@ -1772,8 +1782,8 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
                 : sampled_texture_view(s, words);
     if (!aliases)
       transition_image(s, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
-                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                           (R.enabledFeatures.geometryShader ? VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT : 0),
                        VK_ACCESS_SHADER_READ_BIT);
     info = {sampler(samplerWords, sh->dec->textureUsesDepthCompare[unit],
                    s->fmt.kind != FormatInfo::FLOAT,
@@ -1892,7 +1902,8 @@ void submit_exports(const StreamOutCapture& capture, uint32_t vs, bool trace) {
   VkMemoryBarrier visible{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   visible.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   visible.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-  vkCmdPipelineBarrier(command_buffer(), VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+  const auto source = capture.maxEmits ? VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT : VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+  vkCmdPipelineBarrier(command_buffer(), source,
                        VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                        0, 1, &visible, 0, nullptr, 0, nullptr);
   const auto slot = R.activeSubmission;
@@ -1902,42 +1913,94 @@ void submit_exports(const StreamOutCapture& capture, uint32_t vs, bool trace) {
   pendingExports[exportCount++] = {capture, allocation, slot, R.submissions[slot].serial, vs, trace, false};
   ++R.streamSubmissions;
   R.streamBytes += capture.storage.size;
-  if (!streamBatch || !async_stream_enabled() || exportCount == pendingExports.size())
+  if (capture.geometryRegs || !streamBatch || !async_stream_enabled() || exportCount == pendingExports.size())
     finish_stream_output();
 }
 
-// Follow Cemu's LatteIndices byte order. Keep one record per
-// non-restart occurrence, before raster-only topology expansion. A native
-// indexed draw could reuse an invocation for duplicates and race SSBO writes.
+// Emit independent primitives in the same winding as LatteIndices and the
+// raster converter. Restart and GS cuts delimit runs, including short tails.
+uint32_t stream_width(uint32_t prim) {
+  switch (prim) {
+    case 1: return 1;
+    case 2: case 3: case 0x12: return 2;
+    case 4: case 5: case 6: case 0x11: case 0x13: case 0x14: return 3;
+    default: return 0;
+  }
+}
+
+template<typename Emit>
+void assemble_stream(uint32_t prim, uint32_t count, Emit emit) {
+  switch (prim) {
+    case 1: case 2: case 4:
+      for (uint32_t i = 0, end = count - count % stream_width(prim); i < end; ++i) emit(i);
+      break;
+    case 3: case 0x12:
+      for (uint32_t i = 1; i < count; ++i) { emit(i-1); emit(i); }
+      if (prim == 0x12 && count >= 2) { emit(count-1); emit(0); }
+      break;
+    case 5: case 6:
+      for (uint32_t i = 2; i < count; ++i) {
+        if (prim == 5) { emit(0); emit(i-1); }
+        else { emit(i-2+(i&1)); emit(i-1-(i&1)); }
+        emit(i);
+      }
+      break;
+    case 0x11: case 0x13:
+      for (uint32_t i = 0; i + 3 < count; i += 4) {
+        emit(i); emit(i+1); emit(i+2); emit(i); emit(i+2); emit(i+3);
+      }
+      break;
+    case 0x14:
+      for (uint32_t i = 0; i + 3 < count; i += 2) {
+        emit(i); emit(i+1); emit(i+2); emit(i+1); emit(i+3); emit(i+2);
+      }
+      break;
+  }
+}
+
 struct ExportIndices {
   std::vector<uint32_t> ids;
   uint32_t maximum = 0;
   bool gathered = false;
 };
-const char* decode_export_indices(const uint32_t* regs, uint32_t type, uint32_t address,
-                                  uint32_t count, int32_t base, ExportIndices& plan) {
-  if (type != 0 && type != 1 && type != 4 && type != 9) return "index-type";
-  const uint64_t bytes = uint64_t(count) * ((type == 0 || type == 4) ? 2 : 4);
-  if (address < 0x10000 || uint64_t(address) + bytes > (1ull << 32)) return "index-range";
-  if (count > R.properties.limits.maxStorageBufferRange / 4) return "storage-range";
-  resolve_stream_range(address, bytes);
-  // Point conversion only changes endianness and width. Remove the raw
-  // restart value before adding a signed base, keeping real UINT32_MAX distinct.
-  vk::convert_indices(mem::ptr(address), 1, count, type, false, 0, plan.ids);
-  const bool restart = (regs[mmVGT_MULTI_PRIM_IB_RESET_EN] & 1) != 0;
+
+const char* decode_export_indices(const uint32_t* regs, uint32_t prim, uint32_t type,
+                                  uint32_t address, uint32_t count, int32_t base, ExportIndices& plan) {
+  const auto limit = R.properties.limits.maxStorageBufferRange / 4;
+  if (count > limit) return "storage-range";
+  static thread_local std::vector<uint32_t> words;
+  if (address) {
+    if (type != 0 && type != 1 && type != 4 && type != 9) return "index-type";
+    const uint64_t bytes = uint64_t(count) * ((type == 0 || type == 4) ? 2 : 4);
+    if (address < 0x10000 || uint64_t(address) + bytes > (1ull << 32)) return "index-range";
+    resolve_stream_range(address, bytes);
+    vk::convert_indices(mem::ptr(address), 1, count, type, false, 0, words);
+  }
+  const bool restart = address && (regs[mmVGT_MULTI_PRIM_IB_RESET_EN] & 1);
   const uint32_t marker = regs[REGADDR::VGT_MULTI_PRIM_IB_RESET_INDX];
-  size_t n = 0;
+  plan.ids.clear();
   plan.maximum = 0;
   plan.gathered = false;
-  for (uint32_t value : plan.ids) {
-    if (restart && value == marker) continue;
-    const int64_t biased = int64_t(value) + base;
-    if (biased < 0 || biased > INT32_MAX) return "index-base";
-    if (n && biased != int64_t(plan.ids.front()) + int64_t(n)) plan.gathered = true;
-    plan.ids[n++] = uint32_t(biased);
-    plan.maximum = std::max(plan.maximum, uint32_t(biased));
+  for (uint32_t start = 0; start < count;) {
+    uint32_t end = count;
+    if (restart) {
+      end = start;
+      while (end < count && words[end] != marker) ++end;
+    }
+    const char* error = nullptr;
+    assemble_stream(prim, end-start, [&](uint32_t i) {
+      if (error) return;
+      const auto n = plan.ids.size();
+      if (n >= limit) { error = "storage-range"; return; }
+      const int64_t biased = int64_t(address ? words[start+i] : start+i) + base;
+      if (biased < 0 || biased > INT32_MAX) { error = "index-base"; return; }
+      if (n && biased != int64_t(plan.ids.front()) + int64_t(n)) plan.gathered = true;
+      plan.ids.push_back(uint32_t(biased));
+      plan.maximum = std::max(plan.maximum, uint32_t(biased));
+    });
+    if (error) return error;
+    start = end + 1;
   }
-  plan.ids.resize(n);
   return nullptr;
 }
 
@@ -1997,22 +2060,32 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
     return value && !strcmp(value, "0");
   }();
   if (disabled || !R.enabledFeatures.vertexPipelineStoresAndAtomics) return "device-disabled";
-  if (regs[REGADDR::VGT_GS_MODE] & 3) return "geometry-stage";
-  if (prim != 1 && prim != 2 && prim != 3 && prim != 4 && prim != 6 &&
-      !(indexAddr && (prim == 5 || prim == 0x11 || prim == 0x12 || prim == 0x13 || prim == 0x14)))
-    return "primitive";
-  static thread_local ExportIndices indices;
-  if (indexAddr) {
-    if (const char* error = decode_export_indices(regs, indexType, indexAddr, count, int32_t(firstVertex), indices))
-      return error;
-    if (indices.ids.empty()) return nullptr;
-    count = uint32_t(indices.ids.size());
-    firstVertex = indices.gathered ? 0 : indices.ids.front();
-    // Only this discard pass uses points. The normal pass keeps its original
-    // indices, topology, primitive restart and base vertex.
-    prim = 1;
+  const bool geometry = regs[REGADDR::VGT_GS_MODE] & 3;
+  if (geometry) {
+    if (!R.enabledFeatures.geometryShader) return "geometry-device";
+    if ((regs[REGADDR::VGT_GS_MODE] & 7) != 3) return "geometry-mode";
+    const auto item = regs[mmSQ_GS_VERT_ITEMSIZE];
+    const auto ring = regs[mmSQ_GSVS_RING_ITEMSIZE] & 0x7fff;
+    if (!item || item > ring || regs[mmVGT_GS_OUT_PRIM_TYPE] > 2) return "geometry-ring";
   }
-  const bool gather = indexAddr && indices.gathered;
+  const auto width = stream_width(prim);
+  if (!width || (prim == 0x11 && count != 4)) return "primitive";
+  static thread_local ExportIndices indices;
+  const bool assembled = indexAddr || (prim != 1 && prim != 2 && prim != 4);
+  if (assembled) {
+    if (const char* error = decode_export_indices(regs, prim, indexType, indexAddr, count, int32_t(firstVertex), indices))
+      return error;
+    count = uint32_t(indices.ids.size());
+    if (count) firstVertex = indices.gathered ? 0 : indices.ids.front();
+  } else {
+    count -= count % width;
+  }
+  if (!count) return nullptr;
+  // A real GS receives assembled input primitives. Only vertex-only stores
+  // need dense IDs because they write one record per vertex occurrence.
+  const bool gather = !geometry && assembled && indices.gathered;
+  const bool indexedES = geometry && assembled && indices.gathered;
+  prim = geometry ? (width == 3 ? 4 : width) : 1;
   if (uint64_t(firstVertex) + uint64_t(count) * instances > INT32_MAX) return "vertex-count";
 
   static thread_local std::array<uint32_t, gx2::kNumRegs> shaderRegs;
@@ -2023,30 +2096,53 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
   uint64_t fsKey = 0;
   auto* fs = vk::get_fetch_shader(r, &fsKey, R.frame);
   if (!fs) return "missing-fetch";
-  auto* vs = vk::translate(r, true, fs, fsKey, R.frame);
+  auto* pair = geometry ? vk::geometry_stream(r, fs, fsKey) : nullptr;
+  if (geometry && (!pair || !pair->es.ready() || !pair->gs.ready() || !pair->maxVertices ||
+      pair->maxVertices > R.properties.limits.maxGeometryOutputVertices ||
+      4ull * (pair->es.dec->ringParameterCount + 1) > R.properties.limits.maxGeometryInputComponents))
+    return "geometry-unavailable";
+  auto* vs = geometry ? &pair->es : vk::translate(r, true, fs, fsKey, R.frame);
+  auto* gs = geometry ? &pair->gs : nullptr;
   if (!vs || !vs->ready()) return "shader-unavailable";
-  if (vs->mapping.tfStorageBindingPoint < 0) return "no-exports";
+  auto* writer = geometry ? gs : vs;
+  if (writer->mapping.tfStorageBindingPoint < 0) return "no-exports";
 
   StreamOutCapture capture;
+  const auto outputWidth = geometry ? regs[mmVGT_GS_OUT_PRIM_TYPE] + 1 : width;
+  uint64_t vertices = uint64_t(count) * instances;
   capture.verticesPerInstance = gather ? -int32_t(count) : int32_t(count);
-  const VkDeviceSize idBytes = gather ? VkDeviceSize(count) * sizeof(uint32_t) : 0;
+  const bool compact = geometry && !pair->direct;
+  if (geometry) {
+    if (compact) capture.geometryRegs = const_cast<uint32_t*>(regs);
+    capture.maxEmits = pair->maxVertices;
+    capture.invocations = uint32_t(vertices / width);
+    capture.verticesPerInstance = count / width; // GS input primitives per instance
+    vertices = uint64_t(capture.invocations) * capture.maxEmits;
+  }
+  // Prefix contains one emission flag per GS record or one guest ID per VS input.
+  const VkDeviceSize idBytes = compact ? vertices * 4 : gather ? VkDeviceSize(count) * 4 : 0;
+  if (idBytes > R.properties.limits.maxStorageBufferRange) return "storage-range";
   VkDeviceSize storageSize = idBytes;
   for (uint32_t slot = 0; slot < capture.slots.size(); ++slot) {
-    if (!vs->dec->streamoutBufferWriteMask[slot]) continue;
+    if (!writer->dec->streamoutBufferWriteMask[slot]) continue;
     const uint64_t base = uint64_t(regs[mmVGT_STRMOUT_BUFFER_BASE_0 + slot * 4]) << 8;
     const uint64_t capacity = uint64_t(regs[mmVGT_STRMOUT_BUFFER_SIZE_0 + slot * 4]) << 2;
     const uint64_t stride = uint64_t(regs[mmVGT_STRMOUT_VTX_STRIDE_0 + slot * 4]) << 2;
     const uint32_t cursor = regs[mmVGT_STRMOUT_BUFFER_OFFSET_0 + slot * 4];
     if (!stride || base < 0x10000 || base + capacity > (1ull << 32) || cursor > capacity || (cursor & 3))
       return "target-range";
-    const uint64_t vertices = uint64_t(count) * instances;
-    if (vertices > R.properties.limits.maxStorageBufferRange / stride) return "storage-range";
-    const uint64_t bytes = vertices * stride;
-    const uint64_t firstBytes = uint64_t(firstVertex) * stride;
+    const auto recordBytes = compact ? 2 * stride : stride;
+    if (vertices > R.properties.limits.maxStorageBufferRange / recordBytes) return "storage-range";
+    const uint64_t bytes = vertices * recordBytes;
+    const uint64_t firstBytes = geometry ? 0 : uint64_t(firstVertex) * stride;
     if (bytes > R.properties.limits.maxStorageBufferRange - storageSize ||
         storageSize + bytes > INT32_MAX || firstBytes > INT32_MAX)
       return "storage-range";
-    capture.slots[slot] = {uint32_t(base + cursor), uint32_t(std::min(bytes, ((capacity - cursor) / stride) * stride)),
+    const auto primitiveBytes = stride * outputWidth;
+    const auto writable = ((capacity - cursor) / primitiveBytes) * primitiveBytes;
+    // A GS triangle strip can write more output records than raw emits.
+    const auto publishBytes = compact ? writable : std::min(bytes, writable);
+    capture.slots[slot] = {uint32_t(base + cursor), uint32_t(publishBytes),
                            uint32_t(storageSize), int32_t(int64_t(storageSize) - int64_t(firstBytes))};
     storageSize += bytes;
   }
@@ -2057,12 +2153,12 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
     const auto base = mmSQ_VTX_ATTRIBUTE_BLOCK_START + group.attributeBufferIndex * 7;
     const uint64_t size = uint64_t(r[base + 1]) + 1;
     if (r[base] < 0x10000 || uint64_t(r[base]) + size > (1ull << 32)) return "vertex-range";
-    if (indexAddr) {
+    if (assembled || geometry) {
       const auto trim = binding_trim_metadata(r, vs, group);
       if (!trim.supported) return "vertex-layout";
       if (!trim.rate) continue;
       const bool perVertex = *trim.rate == LatteConst::VertexFetchType2::VERTEX_DATA;
-      const uint64_t maxIndex = perVertex ? indices.maximum : instances - 1;
+      const uint64_t maxIndex = perVertex ? (assembled ? indices.maximum : firstVertex + count - 1) : instances - 1;
       if (maxIndex * trim.stride + trim.attributeEnd > size) return "vertex-range";
       if (gather && perVertex && trim.stride) {
         const auto stride = export_stride(trim);
@@ -2075,27 +2171,41 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
   }
 
   std::array<Surface*, 8> colors{};
-  auto& p = pipeline(r, vs, nullptr, fs, primitive_topology(prim), colors, nullptr);
+  auto& p = pipeline(r, vs, nullptr, fs, primitive_topology(prim), colors, nullptr, gs);
   if (!p.pipeline) return "pipeline";
   end_encoder();
   // Seed only after earlier writers of the destination have published.
   for (const auto& span : capture.slots)
     if (span.bytes) resolve_stream_range(span.guest, span.bytes);
   capture.storage = stream_scratch(storageSize);
-  seed_stream_output(capture);
+  if (compact) memset(capture.storage.mapped, 0, storageSize);
+  else seed_stream_output(capture);
   if (gather) memcpy(capture.storage.mapped, indices.ids.data(), idBytes);
 
-  auto stage = bind_stage(r, vs, p.sets[0], p.dynamicUniforms, 1, 1, colors, nullptr, nullptr, drawId, &capture);
+  auto stage = bind_stage(r, vs, p.sets[0], p.dynamicUniforms, 1, 1, colors, nullptr, nullptr, drawId,
+                          geometry ? nullptr : &capture);
   if (!stage.set) return "unbound-sampled-image";
+  StageResources geom{};
+  if (gs) {
+    geom = bind_stage(r, gs, p.sets[1], p.dynamicUniforms, 1, 1, colors, nullptr, nullptr, drawId, &capture);
+    if (!geom.set) return "unbound-geometry-image";
+  }
   const auto cmd = command_buffer();
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pipeline);
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 0, 1, &stage.set,
                           stage.dynamicOffsetCount, stage.dynamicOffsets.data());
+  if (gs)
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 1, 1, &geom.set,
+                            geom.dynamicOffsetCount, geom.dynamicOffsets.data());
+  if (indexedES) {
+    auto index = snapshot(indices.ids.data(), size_t(count) * sizeof(uint32_t), 4);
+    vkCmdBindIndexBuffer(cmd, index.buffer, index.offset, VK_INDEX_TYPE_UINT32);
+  }
   for (const auto& group : fs->bufferGroups) {
     const auto base = mmSQ_VTX_ATTRIBUTE_BLOCK_START + group.attributeBufferIndex * 7;
     const auto trim = binding_trim_metadata(regs, vs, group);
     const VertexExtent extent{true, trim.rate == LatteConst::VertexFetchType2::INSTANCE_DATA
-                                    ? instances - 1 : firstVertex + count - 1};
+                                    ? instances - 1 : indexedES ? indices.maximum : firstVertex + count - 1};
     const uint32_t copied = trim.supported
         ? vertex_prefix_size(r[base + 1] + 1, trim.stride, trim.attributeEnd, extent) : r[base + 1] + 1;
     UploadSlice slice;
@@ -2115,10 +2225,12 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
   const VkRect2D scissor{{0, 0}, {1, 1}};
   vkCmdSetViewport(cmd, 0, 1, &viewport);
   vkCmdSetScissor(cmd, 0, 1, &scissor);
-  vkCmdDraw(cmd, count, instances, firstVertex, 0);
+  if (indexedES) vkCmdDrawIndexed(cmd, count, instances, 0, 0, 0);
+  else vkCmdDraw(cmd, count, instances, firstVertex, 0);
   vkCmdEndRendering(cmd);
-  submit_exports(capture, regs[mmSQ_PGM_START_VS], drawId != 0);
+  submit_exports(capture, regs[geometry ? mmSQ_PGM_START_GS : mmSQ_PGM_START_VS], drawId != 0);
   if (indexAddr) ++R.indexedExports;
+  if (compact) return nullptr; // actual emission counts were published by the fence consumer
   // GX2 observes advancement when the draw is issued, not on CPU writeback.
   for (size_t slot = 0; slot < capture.slots.size(); ++slot)
     if (capture.slots[slot].bytes)
@@ -2196,6 +2308,42 @@ void stream_batch(bool enabled) {
   if (!enabled) finish_stream_output();
   streamBatch = enabled;
 }
+// Each GS invocation owns a disjoint window. Its flags are zero for unused
+// capacity, one for EMIT and two for EMIT_CUT. Never join two invocations.
+static void publish_geometry(const StreamOutCapture& capture) {
+  auto* regs = capture.geometryRegs;
+  const auto* words = static_cast<const uint32_t*>(capture.storage.mapped);
+  const auto mode = regs[mmVGT_GS_OUT_PRIM_TYPE];
+  const auto prim = mode == 0 ? 1u : mode == 1 ? 3u : 6u;
+  std::array<uint32_t, LATTE_NUM_STREAMOUT_BUFFER> written{};
+  for (uint32_t invocation = 0; invocation < capture.invocations; ++invocation) {
+    const auto first = invocation * capture.maxEmits;
+    const auto end = first + capture.maxEmits;
+    for (auto start = first; start < end && words[start];) {
+      auto next = start + 1;
+      while (next < end && words[next-1] == 1 && words[next]) ++next;
+      assemble_stream(prim, next - start, [&](uint32_t i) {
+        for (size_t slot = 0; slot < written.size(); ++slot) {
+          const auto& span = capture.slots[slot];
+          if (written[slot] >= span.bytes) continue;
+          const auto stride = regs[mmVGT_STRMOUT_VTX_STRIDE_0 + slot*4];
+          const auto* src = words + span.storageOffset/4 + size_t(start+i) * stride * 2;
+          auto* dst = mem::ptr(span.guest + written[slot]);
+          for (uint32_t j = 0; j < stride; ++j)
+            if (src[2*j+1]) memcpy(dst + 4*j, src + 2*j, 4);
+          written[slot] += 4*stride;
+        }
+      });
+      start = next;
+    }
+  }
+  for (size_t slot = 0; slot < written.size(); ++slot) {
+    if (!written[slot]) continue;
+    regs[mmVGT_STRMOUT_BUFFER_OFFSET_0 + slot*4] += written[slot];
+    invalidate(7, capture.slots[slot].guest, written[slot]);
+  }
+}
+
 static void publish_exports(uint64_t preserveBegin, uint64_t preserveEnd) {
   if (!exportCount) return;
   const auto& newest = pendingExports[exportCount - 1];
@@ -2217,7 +2365,8 @@ static void publish_exports(uint64_t preserveBegin, uint64_t preserveEnd) {
   for (size_t i = 0; i < exportCount; ++i) {
     auto& pending = pendingExports[i];
     const auto* output = static_cast<const uint8_t*>(pending.capture.storage.mapped);
-    for (size_t j = 0; j < pending.capture.slots.size(); ++j) {
+    if (pending.capture.geometryRegs) publish_geometry(pending.capture);
+    else for (size_t j = 0; j < pending.capture.slots.size(); ++j) {
       const auto& span = pending.capture.slots[j];
       if (!span.bytes) continue;
       auto* guest = mem::ptr(span.guest);
@@ -2467,6 +2616,8 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
     }
     return skipped("rasterizer-disabled");
   }
+  // The copy program is not a standalone raster vertex shader.
+  if (r[REGADDR::VGT_GS_MODE] & 3) return skipped("geometry-raster");
   if (streamOutWritten && r[mmVGT_STRMOUT_EN]) {
     // The separate stream-out submission already ran the vertex exports.
     static thread_local std::array<uint32_t, gx2::kNumRegs> rasterRegs;

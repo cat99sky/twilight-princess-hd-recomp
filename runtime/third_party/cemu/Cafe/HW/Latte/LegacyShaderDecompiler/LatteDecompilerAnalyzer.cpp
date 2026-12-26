@@ -809,7 +809,7 @@ void LatteDecompiler_analyze(LatteDecompilerShaderContext* shaderContext, LatteD
 		}
 		else if (cfInstruction.type == GPU7_CF_INST_EMIT_VERTEX)
 		{
-			shaderContext->analyzer.numEmitVertex++;
+			if (!cfInstruction.cutOnly) shaderContext->analyzer.numEmitVertex++;
 		}
 		else if (cfInstruction.type == GPU7_CF_INST_CALL)
 		{
@@ -982,7 +982,10 @@ void LatteDecompiler_analyze(LatteDecompilerShaderContext* shaderContext, LatteD
 				if ((it.memWriteCompMask&(1 << f)) != 0)
 					vectorWriteSize = (f + 1) * 4;
 			}
-			shaderContext->output->streamoutBufferStride[it.bufferIndex] = std::max(shaderContext->output->streamoutBufferStride[it.bufferIndex], it.exportArrayBase * 4 + vectorWriteSize);
+			const uint32 stride = shaderContext->contextRegisters[mmVGT_STRMOUT_VTX_STRIDE_0 + it.bufferIndex * 4] << 2;
+			if (shaderContext->options->useTFViaSSBO && it.exportArrayBase * 4 + vectorWriteSize > stride)
+				shader->hasError = true;
+			shaderContext->output->streamoutBufferStride[it.bufferIndex] = std::max(stride, it.exportArrayBase * 4 + vectorWriteSize);
 		}
 	}
 	// analyze input attributes again (if shader has relative GPR read)
@@ -1180,7 +1183,8 @@ void LatteDecompiler_analyze(LatteDecompilerShaderContext* shaderContext, LatteD
 	else if (shaderContext->shaderType == LatteConst::ShaderType::Pixel)
 		shaderContext->output->resourceMappingVK.setIndex = 1;
 	else if (shaderContext->shaderType == LatteConst::ShaderType::Geometry)
-		shaderContext->output->resourceMappingVK.setIndex = 2;
+		// Discard-only ES + GS pipelines have no pixel descriptor set.
+		shaderContext->output->resourceMappingVK.setIndex = shaderContext->options->useTFViaSSBO ? 1 : 2;
 	LatteDecompiler::_initTextureBindingPointsGL(shaderContext);
 	LatteDecompiler::_initTextureBindingPointsVK(shaderContext);
 #ifdef ENABLE_METAL

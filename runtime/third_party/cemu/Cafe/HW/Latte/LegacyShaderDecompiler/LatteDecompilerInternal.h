@@ -73,6 +73,8 @@ struct LatteDecompilerTEXInstruction
 struct LatteDecompilerCFInstruction
 {
 	uint32 type{};
+	bool cutAfterEmit{};
+	bool cutOnly{};
 	uint32 cfAddr{};
 	// for clauses with instructions
 	uint32 addr{};

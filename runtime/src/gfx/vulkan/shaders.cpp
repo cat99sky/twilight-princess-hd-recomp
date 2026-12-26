@@ -516,7 +516,7 @@ bool decompile(Shader& shader, const uint32_t* regs, bool vertex, LatteFetchShad
         shader.error = "Vulkan renderer was not selected before shader translation"; return false;
     }
     if ((regs[Latte::REGADDR::VGT_GS_MODE] & 3) != 0) {
-        shader.error = "geometry shaders are not implemented by this Vulkan backend"; return false;
+        shader.error = "geometry rasterization is unavailable outside the stream pass"; return false;
     }
     if (vertex && !fetch) { shader.error = "vertex shader has no fetch program"; return false; }
     LatteShader_UpdatePSInputs(const_cast<uint32_t*>(regs));
@@ -635,14 +635,13 @@ void verify_key(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, uint
 
 void select_renderer() { g_renderer = std::make_unique<VulkanRenderer>(); }
 
-std::vector<uint32_t> compile_glsl(const std::string& source, bool vertex, std::string* error) {
+static std::vector<uint32_t> compile_stage(const std::string& source, EShLanguage stage, std::string* error) {
     static std::once_flag init;
     static bool initialized = false;
     std::call_once(init, [] { initialized = glslang::InitializeProcess(); });
     if (error) error->clear();
     auto fail = [&](const std::string& reason) { if (error) *error = reason; return std::vector<uint32_t>{}; };
     if (!initialized) return fail("glslang initialization failed");
-    EShLanguage stage = vertex ? EShLangVertex : EShLangFragment;
     glslang::TShader shader(stage);
     const char* text = source.c_str();
     shader.setStrings(&text, 1);
@@ -701,6 +700,80 @@ DescriptorRankPlan make_descriptor_rank_plan(const LatteDecompilerShaderResource
     plan.count = uint8_t(count);
     plan.valid = true;
     return plan;
+}
+
+std::vector<uint32_t> compile_glsl(const std::string& source, bool vertex, std::string* error) {
+    return compile_stage(source, vertex ? EShLangVertex : EShLangFragment, error);
+}
+
+static std::unordered_map<uint64_t, std::unique_ptr<GeometryPair>> geometryPairs;
+
+GeometryPair* geometry_stream(const uint32_t* regs, LatteFetchShader* fetch, uint64_t fetchKey) {
+    // The copy program is part of the GS interface. Include all three programs,
+    // even when guest code has replaced one in-place during the same frame.
+    struct Program { uint8_t* data; uint32_t bytes; };
+    Program programs[3]{};
+    uint64_t key = legacy_state_hash(regs, fetchKey, true);
+    unsigned index = 0;
+    for (auto start : {mmSQ_PGM_START_ES, mmSQ_PGM_START_GS, mmSQ_PGM_START_VS}) {
+        const uint64_t address = uint64_t(regs[start]) << 8;
+        const uint64_t size = uint64_t(regs[start + 1]) << 3;
+        if (!size || size > 0x100000 || address < 0x10000 || address + size > (1ull << 32)) return nullptr;
+        resolve_stream_range(address, size);
+        auto data = ppc_ptr(uint32_t(address));
+        key = hash_bytes(data, size, key ^ size);
+        programs[index++] = {data, uint32_t(size)};
+    }
+    for (auto reg : {mmVGT_GS_OUT_PRIM_TYPE, mmSQ_GS_VERT_ITEMSIZE, mmSQ_GSVS_RING_ITEMSIZE})
+        key = hash_bytes(regs + reg, 4, key);
+    // Texture addresses may change every draw. Only dimension, interpretation
+    // and format specialize generated code, just as for vertex textures.
+    for (uint32_t unit = 0; unit < LATTE_NUM_MAX_TEX_UNITS; ++unit) {
+        const auto* tex = regs + REGADDR::SQ_TEX_RESOURCE_WORD0_N_GS + unit * 7;
+        const uint32_t properties[] = {(tex[0] & 7) | (tex[4] & 0x300), tex[1] & 0x3F00000};
+        key = hash_bytes(properties, sizeof(properties), key);
+    }
+    auto& cached = geometryPairs[key];
+    if (cached) return cached.get();
+    cached = std::make_unique<GeometryPair>();
+    auto& pair = *cached;
+    LatteShader_UpdatePSInputs(const_cast<uint32_t*>(regs));
+    LatteDecompilerOptions options;
+    options.strictMul = options.usesGeometryShader = options.useTFViaSSBO = true;
+    for (auto* stage : {&pair.es, &pair.gs}) {
+        const bool gs = stage == &pair.gs;
+        stage->vertex = !gs;
+        stage->geometry = gs;
+        stage->key = stage->pipelineId = key ^ (gs ? 0x4753ull : 0x4553ull);
+        LatteDecompilerOutput_t out{};
+        auto* state = const_cast<uint32_t*>(regs);
+        if (gs) {
+            LatteDecompiler_DecompileGeometryShader(key, state, programs[1].data, programs[1].bytes,
+                programs[2].data, programs[2].bytes, pair.es.dec->ringParameterCount, options, &out);
+            pair.direct = out.geometryDirect;
+            pair.maxVertices = out.geometryMaxVertices;
+        } else {
+            LatteDecompiler_DecompileVertexShader(key, state, programs[0].data, programs[0].bytes, fetch, options, &out);
+        }
+        if (!out.shader || out.shader->hasError || !out.shader->strBuf_shaderSource ||
+            (gs != (out.resourceMappingVK.tfStorageBindingPoint >= 0))) {
+            free_decompiler(out.shader);
+            stage->error = "invalid geometry stream interface";
+            break;
+        }
+        stage->dec = FinishDecompiledShader(out);
+        stage->mapping = out.resourceMappingVK;
+        stage->uniforms = out.uniformOffsetsVK;
+        stage->descriptorRanks = make_descriptor_rank_plan(stage->mapping, *stage->dec);
+        stage->glsl = stage->dec->strBuf_shaderSource->c_str();
+        stage->spirv = compile_stage(stage->glsl, gs ? EShLangGeometry : EShLangVertex, &stage->error);
+        if (!stage->ready()) {
+            fprintf(stderr, "[vk] stream %s compilation failed: %s\n", gs ? "GS" : "ES", stage->error.c_str());
+            if (getenv("WWHD_VK_DUMP_GS")) fprintf(stderr, "%s\n", stage->glsl.c_str());
+            break;
+        }
+    }
+    return &pair;
 }
 
 LatteFetchShader* get_fetch_shader(const uint32_t* regs, uint64_t* keyOut, uint64_t frame) {
@@ -1040,7 +1113,8 @@ void pack_uniforms_into(const uint32_t* regs, const Shader& shader,
     auto put = [&](int offset, float value) { copy(offset, &value, sizeof value); };
     auto bitsf = [](uint32_t value) { float result; memcpy(&result, &value, 4); return result; };
     uint32_t aluBase = mmSQ_ALU_CONSTANT0_0 + (shader.vertex ? 0x400 : 0);
-    uint32_t blockBase = shader.vertex ? mmSQ_VTX_UNIFORM_BLOCK_START : mmSQ_PS_UNIFORM_BLOCK_START;
+    uint32_t blockBase = shader.geometry ? mmSQ_GS_UNIFORM_BLOCK_START :
+                         shader.vertex ? mmSQ_VTX_UNIFORM_BLOCK_START : mmSQ_PS_UNIFORM_BLOCK_START;
     if (offsets.offset_remapped >= 0) {
         for (const auto& entry : shader.dec->list_remappedUniformEntries_register)
             copy(offsets.offset_remapped + entry.mappedIndexOffset, regs + aluBase + entry.indexOffset / 4, 16);
@@ -1106,6 +1180,11 @@ void reset_shader_memoization() {
 
 void clear_shader_cache() {
     for (auto& [key, shader] : shaders) free_decompiler(shader->dec);
+    for (auto& [key, pair] : geometryPairs) {
+        free_decompiler(pair->es.dec);
+        free_decompiler(pair->gs.dec);
+    }
+    geometryPairs.clear();
     shaders.clear();
     variants.clear();
     programUses.clear();

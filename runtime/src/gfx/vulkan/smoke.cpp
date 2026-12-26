@@ -615,6 +615,110 @@ vk_check(vkCreateSampler(R.device,&si,nullptr,&objects.sampler),"sampler");
  fprintf(stderr,"[renderer smoke] generated GLSL triangle/readback passed (%zu red pixels)\n",red);
  return pixels[center];
 }
+// Feed an actual Latte ES, GS and copy program to the renderer. The ES
+// exports R0.xyzw. The GS reads each input through VFETCH and emits a
+// programmable sequence. The copy program routes one parameter to two slots.
+void geometry_stream_check(uint32_t* r, uint32_t indices, uint32_t out0, uint32_t out1) {
+ if(!R.enabledFeatures.geometryShader) {
+    fprintf(stderr,"[renderer smoke] no geometry shader support, skipping geometry exports\n");
+    return;
+ }
+ const auto alloc=[] { auto p=mem::host_alloc(4096,256);memset(mem::ptr(p),0,4096);return p; };
+ const auto es=alloc(),gs=alloc(),copy=alloc(),obj=alloc(),vs=alloc();
+ const uint32_t esProgram[]={0xc0000000u,(0x26u<<23)|(1u<<21)|0xf003u};
+ memcpy(mem::ptr(es),esProgram,sizeof(esProgram));
+ st32(vs+0xd0,sizeof(esProgram));st32(vs+0xd4,es);st32(vs+0xd8,2);
+ gx2::bind_vertex_shader_regs(r,vs);
+ constexpr uint32_t xyzw=(1u<<12)|(2u<<15)|(3u<<18);
+ const uint32_t copyProgram[]={4,2u<<23,1u<<15,(0x20u<<23)|0x9003u,
+                                1u<<15,(0x21u<<23)|(1u<<21)|0x1000u,0,0,0x9f40,xyzw|1,0,0};
+ memcpy(mem::ptr(copy),copyProgram,sizeof(copyProgram));
+ st32(obj+8,3);st32(obj+20,4);st32(obj+72,3);
+ st32(obj+0x50,gs);st32(obj+0x88,32);st32(obj+0x8c,1);
+ st32(obj+0x90,24);st32(obj+0x94,4);
+ // GX2RBuffer form for the copy shader, direct program pointer for the GS.
+ st32(obj+0xb4,4);st32(obj+0xb8,std::size(copyProgram));st32(obj+0xbc,copy);
+ const auto load=[](uint32_t p) {uint32_t value;memcpy(&value,mem::ptr(p),4);return value;};
+ const auto run=[&](uint32_t input,uint32_t mode,std::vector<int> sequence,
+                    std::vector<uint32_t> expected,bool indexed=true) {
+    const uint32_t width=input==1?1:input==2?2:3;
+    const uint16_t ids[]={5,2,7,4,1,6};
+    memcpy(mem::ptr(indices),ids,sizeof(ids));
+    std::vector<uint32_t> prog={0,(1u<<23)|((width-1)<<10)};
+    unsigned emit=0;
+    for(int id:sequence) {
+        // Negative entries emit and cut. A zero is a standalone cut.
+        if(id)prog.insert(prog.end(),{0xc0000000u|(uint32_t(std::abs(id))<<15)|(4*emit++),(0x26u<<23)|0xf003u});
+        prog.insert(prog.end(),{0,(id>0?0x15u:id<0?0x16u:0x17u)<<23});
+    }
+    prog.back()|=1u<<21;
+    while(prog.size()%4)prog.push_back(0);
+    prog[0]=prog.size()/2;
+    for(unsigned i=0;i<width;++i)prog.insert(prog.end(),{0x9f40u|(i<<24),xyzw|(i+1),0,0});
+    memcpy(mem::ptr(gs),prog.data(),prog.size()*4);
+    st32(obj+4,mode);st32(obj+0x4c,prog.size()*4);
+    gx2::bind_geometry_shader_regs(r,obj);
+    require(r[mmSQ_PGM_START_ES]==es/256 && r[mmSQ_PGM_START_GS]==gs/256 &&
+            r[mmSQ_PGM_START_VS]==copy/256 && r[mmSQ_PGM_START_VS+1]==sizeof(copyProgram)/8 &&
+            r[mmVGT_STRMOUT_VTX_STRIDE_0]==6,"GX2 geometry shader registers");
+    memset(mem::ptr(out0),0xa5,4096);memset(mem::ptr(out1),0xa5,4096);
+    r[mmVGT_STRMOUT_BUFFER_BASE_0]=out0>>8;r[mmVGT_STRMOUT_BUFFER_OFFSET_0]=8;
+    r[mmVGT_STRMOUT_BUFFER_BASE_1]=out1>>8;r[mmVGT_STRMOUT_BUFFER_OFFSET_1]=4;
+    r[mmVGT_STRMOUT_BUFFER_SIZE_0]=1024;r[mmVGT_STRMOUT_BUFFER_SIZE_1]=8;
+    const uint32_t packet[]={gx2::OP_DRAW_INDEXED|(6u<<8),0xc0000000u|input,2*width,0,indices,1,2};
+    const uint32_t plain[]={gx2::OP_DRAW|(4u<<8),0xc0000000u|input,2*width,1,2};
+    const auto resolves=R.streamResolves;
+    if(indexed)gx2::execute(packet,std::size(packet));else gx2::execute(plain,std::size(plain));
+    const bool direct=mode==0 || sequence.size()==mode+1;
+    if(async_stream_enabled() && direct && !expected.empty())
+        require(stream_output_pending() && resolves==R.streamResolves,"fixed GS export forced CPU wait");
+    const auto n=expected.size()*4;
+    const auto capacity=7/(mode+1)*(mode+1);
+    require(r[mmVGT_STRMOUT_BUFFER_OFFSET_0]==8+24*n,"geometry output count");
+    require(r[mmVGT_STRMOUT_BUFFER_OFFSET_1]==4+4*std::min<size_t>(n,capacity),"geometry clipped count");
+    finish_stream_output();
+    for(unsigned i=0;i<n;++i) {
+        auto p=out0+8+24*i;
+        auto idx=(i/expected.size()%2)*width+expected[i%expected.size()];
+        auto value=1+(indexed?ids[idx]:idx);
+        require(load(p)==value && load(p+12)==i/(expected.size()*2),"geometry vertex order or instance");
+        require(load(p+4)==0xa5a5a5a5 && load(p+20)==0xa5a5a5a5,"geometry mask or stride");
+        if(i<capacity)require(load(out1+4+4*i)==value,"geometry copy route");
+    }
+    require(load(out0+8+n*24)==0xa5a5a5a5 && load(out1+4+4*capacity)==0xa5a5a5a5,"geometry overrun");
+ };
+ run(1,0,{1,1},{0,0});
+ run(2,1,{1,2},{0,1});
+ run(4,2,{1,2,3},{0,1,2});
+ run(2,1,{1,2,1},{0,1,1,0},false);
+ run(4,2,{1,2,3,1},{0,1,2,2,1,0});
+ run(4,2,{1,-2,3,2,1},{2,1,0});
+ run(4,1,{1,2,0,3,1},{0,1,2,0});
+ run(4,2,{1,2},{});
+ // Bad shader ranges, malformed VFETCH clauses and undersized slot stride.
+ // Reuse the same addresses after restoring bytes to check cache recovery.
+ const uint32_t badPacket[]={gx2::OP_DRAW|(4u<<8),0xc0000004u,3,1,1};
+ const auto submitted=R.streamSubmissions;
+ for(unsigned fault=0;fault<6;++fault) {
+    const auto savedGS=load(gs),savedCopy=load(copy);
+    const uint32_t invalid=0xfffffff0;
+    gx2::bind_geometry_shader_regs(r,obj);
+    if(fault==0)r[mmSQ_GS_VERT_ITEMSIZE]=0;
+    if(fault==1)r[mmSQ_PGM_START_VS]=0;
+    if(fault==2)r[mmVGT_STRMOUT_VTX_STRIDE_0]=1;
+    if(fault==3)memcpy(mem::ptr(copy),&invalid,4);
+    if(fault==4)memcpy(mem::ptr(gs),&invalid,4);
+    if(fault==5)r[mmSQ_PGM_START_GS]=0x1000000;
+    gx2::execute(badPacket,std::size(badPacket));
+    require(submitted==R.streamSubmissions && r[mmVGT_STRMOUT_BUFFER_OFFSET_0]==8 &&
+            r[mmVGT_STRMOUT_BUFFER_OFFSET_1]==4,"bad GS descriptors changed stream state");
+    memcpy(mem::ptr(gs),&savedGS,4);memcpy(mem::ptr(copy),&savedCopy,4);
+ }
+ run(4,2,{1,2,3},{0,1,2});
+ fprintf(stderr,"[renderer smoke] geometry guards, cache recovery and fixed-count forwarding passed\n");
+ fprintf(stderr,"[renderer smoke] geometry ES/GS/copy, instances, points, lines, triangles, cuts and masked slots passed\n");
+}
+
 // Real GX2 command and Latte translation, including R0 (guest vertex and
 // instance IDs), vertex-rate R1 and instance-rate R2. Slot 0 leaves holes;
 // slot 1 runs out of space mid-instance.
@@ -660,10 +764,11 @@ void indexed_stream_check() {
     memset(mem::ptr(out0),0xa5,4096);memset(mem::ptr(out1),0xa5,4096);
     r[mmVGT_STRMOUT_BUFFER_OFFSET_0]=8;r[mmVGT_STRMOUT_BUFFER_OFFSET_1]=4;
  };
- const auto check=[&](const std::vector<uint32_t>& expected) {
+ const auto check=[&](const std::vector<uint32_t>& expected,unsigned width=1) {
     size_t count=expected.size()*2;
     require(r[mmVGT_STRMOUT_BUFFER_OFFSET_0]==8+count*24,"stream vertex cursor");
-    require(r[mmVGT_STRMOUT_BUFFER_OFFSET_1]==4+std::min<size_t>(7,count)*4,"stream instance cursor");
+    const auto capacity=7/width*width;
+    require(r[mmVGT_STRMOUT_BUFFER_OFFSET_1]==4+std::min<size_t>(capacity,count)*4,"stream instance cursor");
     finish_stream_output();
     for(unsigned i=0;i<count;++i) {
         const auto p=out0+8+i*24;
@@ -671,10 +776,10 @@ void indexed_stream_check() {
         require(load(p)==id && load(p+12)==instance,"guest vertex or instance ID changed");
         require(load(p+16)==1200+id,"indexed vertex attribute fetch");
         require(load(p+4)==0xa5a5a5a5 && load(p+20)==0xa5a5a5a5,"masked export changed padding");
-        if(i<7)require(load(out1+4+i*4)==inst[instance],"instance input was indexed");
+        if(i<capacity)require(load(out1+4+i*4)==inst[instance],"instance input was indexed");
     }
     require(load(out0+4)==0xa5a5a5a5 && load(out0+8+count*24)==0xa5a5a5a5 &&
-            load(out1+32)==0xa5a5a5a5,"stream export escaped its byte range");
+            load(out1+4+capacity*4)==0xa5a5a5a5,"stream export escaped its byte range");
  };
  stream_batch(true);
  reset();
@@ -698,18 +803,30 @@ void indexed_stream_check() {
         const uint32_t packet[]={gx2::OP_DRAW_INDEXED|(6u<<8),0xc0000000u|prim,
             uint32_t(input.size()),type,indices,uint32_t(base),2};
         gx2::execute(packet,std::size(packet));
-        check(expected);
+        check(expected,prim==1?1:prim==2||prim==3||prim==0x12?2:3);
     };
     run(1,{5,2,5,0,13},1,false,{6,3,6,1,14});
     run(6,{7,4,7,13,6,3,8},-2,true,{5,2,5,4,1,6});
     run(3,{13,13},0,true,{});
-    run(5,{4,0,3,4},0,false,{4,0,3,4});
-    run(0x13,{9,5,5,4},0,false,{9,5,5,4});
+    run(5,{4,0,3,4},0,false,{4,0,3,4,3,4});
+    run(0x13,{9,5,5,4},0,false,{9,5,5,9,5,4});
+    run(0x14,{1,2,3,4,5,6,7},0,false,{1,2,3,2,4,3,3,4,5,4,6,5});
+    run(0x12,{2,3,4,13,6,7},0,true,{2,3,3,4,4,2,6,7,7,6});
+    run(6,{2,3,4,5,6,13,7,8,9},0,true,{2,3,4,4,3,5,4,5,6,7,8,9});
+    run(5,{2,3,13,4,5,6,7},0,true,{4,5,6,4,6,7});
+    run(4,{2,3,13,4,5,6,7},0,true,{4,5,6});
+    run(2,{2,3,4,13,5},0,true,{2,3});
+    run(3,{2,3,4,5,13,6},0,true,{2,3,3,4,4,5});
     run(3,{13,13,2,4,13,13,7,5,13},0,true,{2,4,7,5});
     run(4,{1,2,3},2,false,{3,4,5});
     if(type==1||type==9)run(1,{65538,65536,65538},-65536,false,{2,0,2});
     else run(1,{65535,65533,65535},-65533,false,{2,0,2});
  }
+ reset();
+ const uint32_t strip[]={gx2::OP_DRAW|(4u<<8),0xc0000006u,5,2,2};
+ gx2::execute(strip,std::size(strip));
+ check({2,3,4,4,3,5,4,5,6},3);
+ fprintf(stderr,"[renderer smoke] assembled primitives, split restarts, winding, tails and whole-primitive clipping passed\n");
  // The second indexed draw consumes the previous draw's exported R1.x.
  // Its data starts 16 bytes into each 24-byte output record, while the
  // fetch program reads at offset four. Both output slots move to avoid aliasing.
@@ -752,6 +869,8 @@ void indexed_stream_check() {
  }
  fprintf(stderr,"[renderer smoke] indexed producer/consumer GPU gathers=%llu, invalid range guards passed\n",
          (unsigned long long)(R.indexedGpuGathers-oldGathers));
+ bind(0,vertices,8,16);
+ geometry_stream_check(r,indices,out0,out1);
  stream_batch(false);
  std::copy(saved.begin(),saved.end(),r);
  vk::reset_shader_memoization();

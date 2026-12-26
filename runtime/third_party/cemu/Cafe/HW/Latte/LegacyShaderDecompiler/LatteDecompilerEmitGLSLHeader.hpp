@@ -339,6 +339,8 @@ namespace LatteDecompilerGLSL
 			const char* gsInputPrimitive = "";
 			if (drawPrimitiveMode == Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::POINTS)
 				gsInputPrimitive = "points";
+			else if (drawPrimitiveMode == Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::LINES)
+				gsInputPrimitive = "lines";
 			else if (drawPrimitiveMode == Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::TRIANGLES)
 				gsInputPrimitive = "triangles";
 			else if (drawPrimitiveMode == Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::LINE_STRIP)
@@ -359,6 +361,22 @@ namespace LatteDecompilerGLSL
 			if (!decompilerContext->analyzer.hasLoops && decompilerContext->analyzer.numEmitVertex < maxVerticesInGS)
 				maxVerticesInGS = decompilerContext->analyzer.numEmitVertex;
 
+			maxVerticesInGS = std::max(1u, maxVerticesInGS);
+			// Straight-line points or exactly one complete line/triangle need
+			// neither compaction nor a CPU read of the emitted count.
+			bool direct = decompilerContext->options->useTFViaSSBO &&
+				!decompilerContext->analyzer.modifiesPixelActiveState &&
+				maxVerticesInGS == decompilerContext->analyzer.numEmitVertex &&
+				(gsOutPrimType == 0 || maxVerticesInGS == gsOutPrimType + 1);
+			for (const auto& cf : decompilerContext->cfInstructions)
+			{
+				if (cf.type != GPU7_CF_INST_TEX && cf.type != GPU7_CF_INST_ALU &&
+					cf.type != GPU7_CF_INST_MEM_RING_WRITE && cf.type != GPU7_CF_INST_EMIT_VERTEX)
+					direct = false;
+				if (cf.cutAfterEmit) direct = false;
+			}
+			decompilerContext->output->geometryDirect = direct;
+			decompilerContext->output->geometryMaxVertices = maxVerticesInGS;
 			src->add("layout (");
 			if (gsOutPrimType == 0)
 				src->add("points");
@@ -465,6 +483,8 @@ namespace LatteDecompilerGLSL
 				else if (decompilerContext->shaderType == LatteConst::ShaderType::Geometry)
 					src->add("in Vertex" _CRLF);
 				src->add("{" _CRLF);
+				if (decompilerContext->options->useTFViaSSBO)
+					src->add(" int streamInstance;" _CRLF);
 				uint32 ringParameterCountVS2GS = 0;
 				if (decompilerContext->shaderType == LatteConst::ShaderType::Vertex)
 				{

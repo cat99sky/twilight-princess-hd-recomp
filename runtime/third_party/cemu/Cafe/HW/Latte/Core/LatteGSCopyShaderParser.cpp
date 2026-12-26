@@ -71,6 +71,8 @@ bool LatteGSCopyShaderParser_getExportTypeByOffset(LatteParsedGSCopyShader* shad
 
 bool LatteGSCopyShaderParser_parseClauseVtx(LatteParsedGSCopyShader* shaderContext, uint8* programData, uint32 programSize, uint32 addr, uint32 count)
 {
+	if (uint64(addr) * 8 + uint64(count) * 16 > programSize)
+		return false;
 	for(uint32 i=0; i<count; i++)
 	{
 		uint32 instructionAddr = addr*2+i*4;
@@ -199,20 +201,15 @@ LatteParsedGSCopyShader* LatteGSCopyShaderParser_parse(uint8* programData, uint3
 			}
 			else if( cf_inst23_7 == GPU7_CF_INST_VTX )
 			{
-				LatteGSCopyShaderParser_parseClauseVtx(shaderContext, programData, programSize, addr, count);
+				if (!LatteGSCopyShaderParser_parseClauseVtx(shaderContext, programData, programSize, addr, count))
+				{
+					delete shaderContext;
+					return nullptr;
+				}
 			}
-			else if (cf_inst23_7 == GPU7_CF_INST_MEM_STREAM0_WRITE ||
-				cf_inst23_7 == GPU7_CF_INST_MEM_STREAM1_WRITE )
+			else if (cf_inst23_7 >= GPU7_CF_INST_MEM_STREAM0_WRITE && cf_inst23_7 < GPU7_CF_INST_MEM_STREAM0_WRITE + 4)
 			{
-				// streamout
-				uint32 bufferIndex;
-				if (cf_inst23_7 == GPU7_CF_INST_MEM_STREAM0_WRITE)
-					bufferIndex = 0;
-				else if (cf_inst23_7 == GPU7_CF_INST_MEM_STREAM1_WRITE)
-					bufferIndex = 1;
-				else
-					cemu_assert_debug(false);
-
+				uint32 bufferIndex = cf_inst23_7 - GPU7_CF_INST_MEM_STREAM0_WRITE;
 				uint32 exportArrayBase = (cfWord0 >> 0) & 0x1FFF;
 				uint32 memWriteArraySize = (cfWord1 >> 0) & 0xFFF;
 				uint32 memWriteCompMask = (cfWord1 >> 12) & 0xF;

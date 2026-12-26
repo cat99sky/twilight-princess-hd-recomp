@@ -279,6 +279,8 @@ struct LatteDecompilerOutput_t
 
 	// streamout info
 	std::bitset<LATTE_NUM_STREAMOUT_BUFFER> streamoutBufferWriteMask;
+	bool geometryDirect{};
+	uint32 geometryMaxVertices{};
 	uint32 streamoutBufferStride[LATTE_NUM_STREAMOUT_BUFFER]{};
 
 	// uniform locations
